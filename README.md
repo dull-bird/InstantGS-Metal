@@ -8,6 +8,32 @@ Train 3D Gaussian splats from a COLMAP scene, inspect them in a SwiftUI viewer a
 
 **iOS 17+** — The [app sources and XcodeGen configuration](Apps/iOSApp) are included. The framework build and Swift type check passed against the iPhoneOS SDK. Building and running the complete app on an iPhone, including capture and performance tests, remains unverified.
 
+## Apple Silicon & Metal porting summary
+
+The training pipeline implements ideas from the published papers independently. The second table covers native tools, apps and tests.
+
+### Training pipeline on Apple M6
+
+| Algorithm / module | Apple Silicon & Metal adaptation | Source |
+| --- | --- | --- |
+| Gaussian storage & initialization | Share a bounded Metal buffer between CPU and GPU. Initialize scales from three nearest neighbors in Morton-sorted data. Keep DC in FP32 and quantize higher SH coefficients to INT8 in blocks of 32. | [CommonTypes.h](Shaders/CommonTypes.h), [InstantGSEngine.mm](Core/InstantGSEngine.mm), [ColmapIO.mm](Core/ColmapIO.mm) |
+| Projection & binning | Project calibrated pinhole cameras with EWA blur (`eps2d = 0.3`). Cull inactive tiles and pack tile and depth into 24 or 32 bits. | [Projection.metal](Shaders/Projection.metal) |
+| Radix sort | Use `simd_ballot` and prefix sums to sort eight pairs per thread. The GPU dispatches three or four passes depending on key width. | [RadixSort.metal](Shaders/RadixSort.metal), [InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+| Forward rasterization | Composite 16×16 tiles front to back. Cache 64 splats per batch and stop when the remaining transmittance drops below 0.0001. | [RasterForward.metal](Shaders/RasterForward.metal) |
+| Loss & active tiles | Fuse L1, separable D-SSIM and optional edge loss. Track errors for each camera to select 32×32 regions for later steps. | [LossAndSuperTiles.metal](Shaders/LossAndSuperTiles.metal) |
+| Backward kernels | Switch between butterfly reductions (`simd_shuffle_xor`), 8×8 SIMD matrix operations and a per-pixel atomic reference. | [RasterBackward.metal](Shaders/RasterBackward.metal) |
+| Optimization & density | Compact visible Gaussians for sparse Adam. Reuse slots after Fisher pruning, then split or clone selected splats. Batch up to 20 steps per command buffer. | [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal), [InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+
+### Apple-platform additions
+
+| Module | Apple Silicon & Metal implementation | Verification status | Source |
+| --- | --- | --- | --- |
+| Scene I/O | Load COLMAP binary or text files, decode images with ImageIO, and export PLY and SPLAT. | Host tests cover PLY reload and SPLAT export. | [ColmapIO.mm](Core/ColmapIO.mm), [PlyExporter.cpp](Core/PlyExporter.cpp) |
+| CLI & recording | Evaluate held-out views, time GPU kernels and record H.264 orbit videos. | M6 measurements below. | [CLI_main.mm](Core/CLI_main.mm), [DemoRecorder.mm](Core/DemoRecorder.mm) |
+| SwiftUI viewer | Use MetalKit for orbit, pan and keyboard navigation. Compare two models or a snapshot and the live result. | Split renders tested on M6. The viewer requests 120 Hz. | [Apps/MacViewer](Apps/MacViewer), [InstantGSEngine.hpp](Core/InstantGSEngine.hpp), [RasterForward.metal](Shaders/RasterForward.metal) |
+| Parity tests | Compare CPU gradient implementations against FP64 finite differences and check Metal buffer offsets. | Host tests on Linux and macOS, plus pipeline initialization on M6. | [test_fp64_parity.mm](Tests/test_fp64_parity.mm), [InstantGSMath.hpp](Core/InstantGSMath.hpp) |
+| iOS capture & training | Convert ARKit poses to pinhole cameras, seed points from LiDAR depth and expose training and viewing in SwiftUI. | SDK build and type check passed. iPhone validation pending. | [Apps/iOSApp](Apps/iOSApp), [build_ios_framework.sh](scripts/build_ios_framework.sh) |
+
 ## Start on macOS
 
 Use Xcode with the Metal toolchain. Run these commands from the repository root with your own scene containing `images/` and `sparse/0/`.

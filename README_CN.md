@@ -8,6 +8,32 @@
 
 **iOS 17+** — 已提供 [App 源码和 XcodeGen 配置](Apps/iOSApp)。基于 iPhoneOS SDK 的框架构建和 Swift 类型检查已通过。完整 App 仍待 iPhone 真机编译、安装、采集验证与性能实测。
 
+## Apple Silicon 与 Metal 移植对照
+
+训练管线根据公开论文独立实现。第二张表列出为 Apple 平台新增的工具、应用和测试。
+
+### Apple M6 上的训练管线
+
+| 算法 / 模块 | 针对 Apple Silicon 与 Metal 的实际改造 | 源码 |
+| --- | --- | --- |
+| 高斯存储与初始化 | CPU 与 GPU 共用有容量上限的 Metal 缓冲区。对点做 Morton 排序，按三个近邻估计初始尺度。球谐零阶系数保留 FP32，高阶系数每 32 个高斯一组量化为 INT8。 | [CommonTypes.h](Shaders/CommonTypes.h)、[InstantGSEngine.mm](Core/InstantGSEngine.mm)、[ColmapIO.mm](Core/ColmapIO.mm) |
+| 投影与分块 | 使用标定内参和 EWA 投影（`eps2d = 0.3`），剔除非活跃块，将块编号和深度打包为 24 或 32 位排序键。 | [Projection.metal](Shaders/Projection.metal) |
+| 基数排序 | 通过 `simd_ballot` 和前缀和让每个线程处理 8 对键值。GPU 按键宽间接调度 3 趟或 4 趟排序。 | [RadixSort.metal](Shaders/RadixSort.metal)、[InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+| 前向光栅化 | 在 16×16 像素块内从前向后合成，每批缓存 64 个高斯，剩余透射率低于 0.0001 时提前结束。 | [RasterForward.metal](Shaders/RasterForward.metal) |
+| 损失与活跃分块 | 融合 L1、可分离 D-SSIM 和可选的边缘损失。按视角累计误差，选择后续步骤要处理的 32×32 区域。 | [LossAndSuperTiles.metal](Shaders/LossAndSuperTiles.metal) |
+| 反向内核 | 提供蝶形归约（`simd_shuffle_xor`）、8×8 SIMD 矩阵运算和逐像素原子累加三种实现，可切换对比。 | [RasterBackward.metal](Shaders/RasterBackward.metal) |
+| 优化与密度控制 | 压缩可见高斯列表，执行稀疏 Adam。回收 Fisher 剪枝释放的槽位，再分裂或克隆选中的高斯。每个命令缓冲区最多批处理 20 步。 | [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal)、[InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+
+### Apple 平台新增功能
+
+| 模块 | Apple Silicon 与 Metal 实际实现 | 验证状态 | 源码 |
+| --- | --- | --- | --- |
+| 场景输入与模型导出 | 读取二进制或文本 COLMAP 文件，用 ImageIO 解码图像，支持导出 PLY 和 SPLAT。 | 宿主测试覆盖 PLY 回读和 SPLAT 导出。 | [ColmapIO.mm](Core/ColmapIO.mm)、[PlyExporter.cpp](Core/PlyExporter.cpp) |
+| 命令行与录制 | 评测留出视角，测量 GPU 内核耗时，录制 H.264 环绕视频。 | M6 实测见下文。 | [CLI_main.mm](Core/CLI_main.mm)、[DemoRecorder.mm](Core/DemoRecorder.mm) |
+| SwiftUI 查看器 | 通过 MetalKit 实现旋转、平移和键盘漫游，支持双模型对比或对比快照与实时结果。 | M6 已生成分屏渲染图。查看器请求 120 Hz。 | [Apps/MacViewer](Apps/MacViewer)、[InstantGSEngine.hpp](Core/InstantGSEngine.hpp)、[RasterForward.metal](Shaders/RasterForward.metal) |
+| 一致性测试 | 用 FP64 有限差分核对 CPU 梯度实现，检查 Metal 缓冲区绑定偏移。 | Linux 和 macOS 宿主测试通过，M6 管线初始化通过。 | [test_fp64_parity.mm](Tests/test_fp64_parity.mm)、[InstantGSMath.hpp](Core/InstantGSMath.hpp) |
+| iOS 采集与训练 | 转换 ARKit 相机位姿，用 LiDAR 深度初始化点云，提供 SwiftUI 训练和查看界面。 | SDK 框架构建和类型检查通过，iPhone 真机待验。 | [Apps/iOSApp](Apps/iOSApp)、[build_ios_framework.sh](scripts/build_ios_framework.sh) |
+
 ## 在 macOS 上运行
 
 安装带 Metal 工具链的 Xcode，准备含 `images/` 和 `sparse/0/` 的 COLMAP 场景，在仓库根目录执行以下命令。
