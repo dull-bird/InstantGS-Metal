@@ -29,8 +29,21 @@ Benchmark references
    Rendering (2018).
    https://www-sop.inria.fr/reves/Basilic/2018/HPPFDB18/
 
-Only numerical benchmark results are included. Datasets and scene renders
-are excluded from this release.
+For Tanks and Temples and Deep Blending, only numerical results are
+included. No source datasets are distributed.
+
+ETH3D research gallery
+
+T. Schöps, J. L. Schönberger, S. Galliani, T. Sattler, K. Schindler,
+M. Pollefeys and A. Geiger. A Multi-View Stereo Benchmark with
+High-Resolution Images and Multi-Camera Videos (CVPR 2017).
+https://www.eth3d.net/datasets
+
+The README links to separately hosted animations reconstructed and
+rendered by InstantGS-Metal contributors from Courtyard, Kicker and
+Terrace. These animations and the original ETH3D data are licensed
+under Creative Commons Attribution-NonCommercial-ShareAlike 4.0.
+https://creativecommons.org/licenses/by-nc-sa/4.0/
 
 Optional video reconstruction
 

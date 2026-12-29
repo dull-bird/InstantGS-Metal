@@ -8,6 +8,23 @@ Turn a video or overlapping photos into a 3D Gaussian scene on Apple Silicon. Or
 
 macOS 14 or later. This beta is ad hoc signed and has no Apple notarization. Gatekeeper may block it. A source build is available below.
 
+## Real scenes from photographs
+
+InstantGS-Metal trained and rendered these scenes on an Apple M6. All three loops show the **final models after 3,500 steps**. Courtyard and Kicker follow smooth camera paths. Terrace cycles through four training views because interpolated views showed ghosting. Click a preview to enlarge it.
+
+| Courtyard | Kicker | Terrace |
+| :---: | :---: | :---: |
+| [![Moving past deck chairs in a brick courtyard](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/courtyard.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/courtyard.webp) | [![Moving around a round table and bookshelves](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/kicker.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/kicker.webp) | [![Four views of the terrace, windows and lawn](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/terrace.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/terrace.webp) |
+| 38 photos · **53.05 s** | 31 photos · **48.71 s** | 23 photos · **51.76 s** |
+
+All photos were used for training with ETH3D’s camera poses and sparse points. Times cover training only, excluding loading and rendering. These previews have no held-out test split.
+
+[ETH3D](https://www.eth3d.net/datasets) · T. Schöps et al., CVPR 2017. The three reconstructed animations are licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [training settings and credits](https://github.com/dull-bird/InstantGS-Metal/releases/tag/eth3d-gallery-1).
+
+Videos by the dataset authors, separate from our renders · [DL3DV-10K highlights](https://dl3dv-10k.github.io/DL3DV-10K/assets/img/teaser1080-2x.mp4) · [Mip-NeRF 360 garden](https://jonbarron.info/mipnerf360/img/gardenvase_720.mp4)
+
+## Synthetic scenes
+
 [![A pool house during Metal training and a full orbit, with a running training timer](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4)
 
 [Watch training and a 360° orbit · MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4) · The training clock shows actual accumulated Metal training time on M6. This separate demonstration uses 96 synthetic images with known camera poses and 100,800 colored surface samples. The first four seconds are a timelapse.

@@ -8,6 +8,23 @@
 
 需要 macOS 14 或更高版本。测试版仅有本地临时签名，未经 Apple 公证，系统可能阻止打开。下方也提供源码构建方法。
 
+## 实拍场景重建
+
+下方动图由 InstantGS-Metal 在 Apple M6 上训练并渲染。三段都展示 **3,500 步后的最终模型**。庭院和阅览室采用连续运镜。露台在插值视角下有明显重影，因此轮播四个实拍机位的渲染结果。点击动图可放大查看。
+
+| Courtyard · 庭院 | Kicker · 阅览室 | Terrace · 露台 |
+| :---: | :---: | :---: |
+| [![镜头沿砖墙前的桌椅横移](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/courtyard.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/courtyard.webp) | [![镜头绕过圆桌，展示室内书架](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/kicker.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/kicker.webp) | [![四个机位展示露台座椅、窗户和草坪](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/terrace.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/terrace.webp) |
+| 38 张照片 · **53.05 秒** | 31 张照片 · **48.71 秒** | 23 张照片 · **51.76 秒** |
+
+使用 ETH3D 提供的相机位姿和稀疏点，全部照片参与训练。时间只计训练，不含加载和渲染。画面用于展示效果，未留出独立测试视角。
+
+[ETH3D 数据集](https://www.eth3d.net/datasets) · T. Schöps 等，CVPR 2017。三段重建动图按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 发布。查看[训练设置与署名](https://github.com/dull-bird/InstantGS-Metal/releases/tag/eth3d-gallery-1)。
+
+数据集作者的原始演示（非本项目渲染） · [DL3DV-10K 场景集锦](https://dl3dv-10k.github.io/DL3DV-10K/assets/img/teaser1080-2x.mp4) · [Mip-NeRF 360 花园](https://jonbarron.info/mipnerf360/img/gardenvase_720.mp4)
+
+## 合成场景演示
+
 [![泳池别墅从训练到 360° 环绕，画面中显示累计训练耗时](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4)
 
 [观看训练与环绕录像 · MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4) · 画面中的计时器显示 M6 上实际累计的训练耗时。这个独立演示用了 96 张已知相机位姿的合成图像和 100,800 个带颜色的表面点，前 4 秒是延时录像。
