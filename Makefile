@@ -107,8 +107,8 @@ app: $(CLI_BIN) Apps/Shared/FramePresenter.swift Apps/MacViewer/VideoImport.swif
 		'<key>CFBundleIdentifier</key><string>org.instantgs.metal.macviewer</string>' \
 		'<key>CFBundleName</key><string>InstantGSViewer</string>' \
 		'<key>CFBundlePackageType</key><string>APPL</string>' \
-		'<key>CFBundleShortVersionString</key><string>3.8.0</string>' \
-		'<key>CFBundleVersion</key><string>3801</string>' \
+		'<key>CFBundleShortVersionString</key><string>3.9.0</string>' \
+		'<key>CFBundleVersion</key><string>3900</string>' \
 		'<key>CFBundleIconFile</key><string>AppIcon</string>' \
 		'<key>CFBundleDocumentTypes</key><array><dict>' \
 		'<key>CFBundleTypeName</key><string>Gaussian PLY</string>' \

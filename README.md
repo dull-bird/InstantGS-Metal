@@ -4,26 +4,26 @@
 
 Turn a video or overlapping photos into a 3D Gaussian scene on Apple Silicon. Orbit around the result, compare models and export PLY or SPLAT. The native C++20 and Metal 3.1 engine faithfully ports the core training algorithms of official [InstantGS](https://github.com/jonggul2/InstantGS) (Apache-2.0, [paper](https://arxiv.org/abs/2612.29510)).
 
-**[Download for Mac · Apple Silicon](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/InstantGS-Metal-3.8.0-beta.1-arm64.zip)** · [Beta notes and checksums](https://github.com/dull-bird/InstantGS-Metal/releases/tag/v3.8.0-beta.1)
+**[Download for Mac · Apple Silicon (v3.9.0)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.9.0/InstantGS-Metal-3.9.0-arm64.zip)** · [Release notes and checksums](https://github.com/dull-bird/InstantGS-Metal/releases/tag/v3.9.0)
 
-macOS 14 or later. This beta is ad hoc signed and has no Apple notarization. Gatekeeper may block it, and `v3.8.0-beta.1` predates the faithful InstantGS port on `main`. Build from source below to run the latest engine.
+macOS 14 or later. This release is ad hoc signed and has no Apple notarization. Gatekeeper may block launch. A source build is available below.
 
 ## Real scenes from photographs
 
-InstantGS-Metal trained and rendered these previews on an Apple M6 using the **pre-port `v3.8.0-beta.1` (`981b514`) engine** (3,500 steps). See the [faithful-port ETH3D evaluation below](#faithful-instantgs-port-eth3d-results-apple-m6) for measured improvements on `main`. Courtyard and Kicker follow smooth camera paths. Terrace cycles through four training views because the earlier build showed ghosting on interpolated views. Click a preview to enlarge it.
+InstantGS-Metal `v3.9.0` (faithful InstantGS port) trained and rendered these scenes on an Apple M6. All three loops show the **final models after 1,600 Quality steps** (960 px long edge, 1M Gaussian cap) along smooth interpolated camera paths, including Terrace. Click a preview to enlarge it.
 
 | Courtyard | Kicker | Terrace |
 | :---: | :---: | :---: |
-| [![Moving past deck chairs in a brick courtyard](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/courtyard.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/courtyard.webp) | [![Moving around a round table and bookshelves](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/kicker.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/kicker.webp) | [![Four views of the terrace, windows and lawn](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/terrace.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-1/terrace.webp) |
-| 38 photos · **53.05 s** | 31 photos · **48.71 s** | 23 photos · **51.76 s** |
+| [![Moving past deck chairs in a brick courtyard](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-2/courtyard.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-2/courtyard.webp) | [![Moving around a round table and bookshelves](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-2/kicker.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-2/kicker.webp) | [![Smooth glide across the terrace, windows and overhang](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-2/terrace.webp)](https://github.com/dull-bird/InstantGS-Metal/releases/download/eth3d-gallery-2/terrace.webp) |
+| 38 photos · **132.90 s** | 31 photos · **119.32 s** | 23 photos · **137.65 s** |
 
-All photos were used for training with ETH3D’s camera poses and sparse points. Times cover training only, excluding loading and rendering. These previews have no held-out test split.
+All photos were used for training with ETH3D’s camera poses and sparse points. Times cover training only, excluding loading and rendering. These previews have no held-out test split; held-out before/after PSNR and SSIM measurements appear below.
 
-[ETH3D](https://www.eth3d.net/datasets) · T. Schöps et al., CVPR 2017. The three reconstructed animations are licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [training settings and credits](https://github.com/dull-bird/InstantGS-Metal/releases/tag/eth3d-gallery-1).
+[ETH3D](https://www.eth3d.net/datasets) · T. Schöps et al., CVPR 2017. The three reconstructed animations are licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [training settings and credits](https://github.com/dull-bird/InstantGS-Metal/releases/tag/eth3d-gallery-2).
 
 Videos by the dataset authors, separate from our renders · [DL3DV-10K highlights](https://dl3dv-10k.github.io/DL3DV-10K/assets/img/teaser1080-2x.mp4) · [Mip-NeRF 360 garden](https://jonbarron.info/mipnerf360/img/gardenvase_720.mp4)
 
-## Synthetic scenes
+## Synthetic scenes (recorded with pre-port `v3.8.0-beta.1`)
 
 [![A pool house during Metal training and a full orbit, with a running training timer](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4)
 

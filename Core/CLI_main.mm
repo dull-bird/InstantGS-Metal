@@ -143,17 +143,17 @@ void draw_split_hud_labels_rgba8(
         char bot_text[224];
         if (has_eval_psnr && cst.psnr_db > 0.0f) {
             std::snprintf(bot_text, sizeof(bot_text),
-                          "BOTTOM: InstantGS-Metal v3.7 (Step %u | %.1fs | %.2f dB [%+.2f dB] | %.1fK splats)",
+                          "BOTTOM: InstantGS-Metal v3.9 (Step %u | %.1fs | %.2f dB [%+.2f dB] | %.1fK splats)",
                           st.current_iteration, st.elapsed_train_sec, holdout_psnr,
                           holdout_psnr - cst.psnr_db, double(st.active_gaussians) / 1000.0);
         } else if (has_eval_psnr) {
             std::snprintf(bot_text, sizeof(bot_text),
-                          "BOTTOM: InstantGS-Metal v3.7 (Step %u | %.1fs | %.2f dB | %.1fK splats)",
+                          "BOTTOM: InstantGS-Metal v3.9 (Step %u | %.1fs | %.2f dB | %.1fK splats)",
                           st.current_iteration, st.elapsed_train_sec, holdout_psnr,
                           double(st.active_gaussians) / 1000.0);
         } else {
             std::snprintf(bot_text, sizeof(bot_text),
-                          "BOTTOM: InstantGS-Metal v3.7 (Step %u | %.1fs | %.1fK splats)",
+                          "BOTTOM: InstantGS-Metal v3.9 (Step %u | %.1fs | %.1fK splats)",
                           st.current_iteration, st.elapsed_train_sec,
                           double(st.active_gaussians) / 1000.0);
         }

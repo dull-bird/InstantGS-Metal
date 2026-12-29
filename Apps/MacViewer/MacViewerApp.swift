@@ -34,7 +34,7 @@ struct MacViewerContentView: View {
     @State private var isTrainingLive: Bool = false
     @State private var selectedBackend: UInt32 = 1
     @State private var selectedLossMode: UInt32 = 0
-    @State private var activeTilesRatio: Double = 0.70
+    @State private var activeTilesRatio: Double = 1.0
     @State private var splitMode: UInt32 = 1 // 0 = Full, 1 = Top/Bottom Split, 2 = Peek Top
     @State private var splitRatio: Double = 0.50
     @State private var autoSnapshotStep: UInt32 = 40
@@ -182,7 +182,7 @@ struct MacViewerContentView: View {
     private var viewport: some View {
         MetalSplatView(engine: engine, cameraController: cameraController,
                        isTrainingLive: $isTrainingLive, splitMode: splitMode,
-                       splitRatio: Float(splitRatio), stepsPerFrame: 20, onFrameTick: refreshStats)
+                       splitRatio: Float(splitRatio), stepsPerFrame: 4, onFrameTick: refreshStats)
             .overlay(alignment: .topLeading) {
                 if splitMode != 0 && compStats.has_snapshot {
                     Text(snapshotLabelString(compStats)).padding(8).background(.regularMaterial, in: Capsule()).padding()
@@ -425,7 +425,7 @@ struct MacViewerContentView: View {
         guard engineHandle == nil else { return }
         var cfg = igs_default_config()
         cfg.eval_split = true
-        cfg.batch_steps = 20
+        cfg.batch_steps = 4
         cfg.backend = selectedBackend
         cfg.loss_mode = selectedLossMode
         cfg.active_tiles_ratio = Float(activeTilesRatio)

@@ -24,7 +24,7 @@ Use a steady shot of a static subject with visible texture. Walk around it and a
 
 ### Command line
 
-Install [FFmpeg](https://ffmpeg.org/) for command-line video decoding. The default is Quick. Append `--detail` for 800 steps or `--quality` for 3,500 steps. Both modes train on the larger sampled RGB frames with rescaled camera intrinsics and allow the Gaussian pool to grow. Depth estimation stays on the smaller image grid. To use prepared PNGs, replace the video argument with the directory and add `--prepared-frames --frames 12` for files numbered from `0001.png` to `0012.png`. Prepared-frame timings exclude decoding.
+Install [FFmpeg](https://ffmpeg.org/) for command-line video decoding. The default is Quick. Append `--detail` for 800 steps or `--quality` for 1,600 steps (official InstantGS Quality schedule). Both modes train on the larger sampled RGB frames with rescaled camera intrinsics and allow the Gaussian pool to grow. Depth estimation stays on the smaller image grid. To use prepared PNGs, replace the video argument with the directory and add `--prepared-frames --frames 12` for files numbered from `0001.png` to `0012.png`. Prepared-frame timings exclude decoding.
 
 ```sh
 python3 scripts/setup_video.py
@@ -35,7 +35,7 @@ PYTHONPATH="$runtime/da3" "$runtime/venv/bin/python" scripts/video_to_3dgs.py \
 
 Choose a new output directory for each run. Use `--scene-only` to stop after reconstruction. For lower memory use, try `--frames 8 --resolution 392`. The app estimates depth from up to 12 frames with a 504-pixel target long edge. The MPS guard limits the product of frame count and squared resolution. A 12-frame, 700-pixel trial was stopped near 30 GB of process footprint on a 32 GB Mac. Long or detailed scenes need a different sampling strategy.
 
-The [converter](../scripts/video_to_3dgs.py) discards low-confidence depth samples and uses a fixed random seed to sample points from each view. It transforms camera translations and points into the same relative scale and uses the first camera as the world frame. The exported coordinates are not metric. At least 15,000 samples are required to skip sparse edge seeding. At 80–100 iterations the density update window closes before the first scheduled split.
+The [converter](../scripts/video_to_3dgs.py) discards low-confidence depth samples and uses a fixed random seed to sample points from each view. It transforms camera translations and points into the same relative scale and uses the first camera as the world frame. The exported coordinates are not metric. Fixed-density Quick mode (`80–100` steps) passes `--no-sample-bbox-faces` and keeps the exact seeded point count without densification.
 
 ### What the timings mean
 
