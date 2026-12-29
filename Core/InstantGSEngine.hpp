@@ -35,7 +35,7 @@ typedef struct IGSEngineConfigC {
     float    active_tiles_ratio;
     int32_t  max_image_dim;
     bool     eval_split;
-    bool     sobel_edge_seeding;
+    bool     sample_bbox_faces;
 } IGSEngineConfigC;
 
 typedef enum IGSSplitViewModeC {
@@ -166,21 +166,73 @@ struct BenchKernelMetrics {
 };
 
 struct EngineConfig {
+    TrainingPreset     preset              = TrainingPreset::Default;
     uint32_t           max_gaussians       = 500000u;
-    uint32_t           total_iterations    = 1500u;
+    uint32_t           total_iterations    = 1000u;
     uint32_t           batch_steps         = 20u;
     IGSBackwardBackend backend             = IGS_BACKEND_SIMD_BUTTERFLY;
     IGSLossMode        loss_mode           = IGS_LOSS_STANDARD;
     IGSBackgroundMode  bg_mode             = IGS_BG_BLACK;
-    float              active_tiles_ratio  = 0.70f;
+    float              active_tiles_ratio  = 1.0f;
+    float              compact_box_mult    = 1.0f;
+    float              lambda_dssim        = 0.2f;
+    float              lambda_l2           = 6.0f;
     int                max_image_dim       = 1600;
     bool               eval_split          = false;
-    bool               sobel_edge_seeding  = true;
+    bool               sample_bbox_faces   = true;
     bool               compare_split       = false;
     uint32_t           split_snapshot_step = 0u;
+    bool               has_lambda_dssim    = false;
+    bool               has_lambda_l2       = false;
+    bool               has_compact_box     = false;
 };
 
-EngineConfig make_preset_config(TrainingPreset preset);
+inline EngineConfig make_preset_config(TrainingPreset preset) {
+    EngineConfig c{};
+    c.preset = preset;
+    switch (preset) {
+        case TrainingPreset::Fast:
+            c.max_gaussians      = 500000u;
+            c.total_iterations   = 800u;
+            c.batch_steps        = 4u;
+            c.backend            = IGS_BACKEND_SIMD_BUTTERFLY;
+            c.loss_mode          = IGS_LOSS_STANDARD;
+            c.active_tiles_ratio = 1.0f;
+            c.compact_box_mult   = 1.0f;
+            c.lambda_dssim       = 0.2f;
+            c.lambda_l2          = 6.0f;
+            c.max_image_dim      = 1280;
+            c.sample_bbox_faces  = true;
+            break;
+        case TrainingPreset::Default:
+            c.max_gaussians      = 500000u;
+            c.total_iterations   = 1000u;
+            c.batch_steps        = 4u;
+            c.backend            = IGS_BACKEND_SIMD_BUTTERFLY;
+            c.loss_mode          = IGS_LOSS_STANDARD;
+            c.active_tiles_ratio = 1.0f;
+            c.compact_box_mult   = 1.0f;
+            c.lambda_dssim       = 0.2f;
+            c.lambda_l2          = 6.0f;
+            c.max_image_dim      = 1600;
+            c.sample_bbox_faces  = true;
+            break;
+        case TrainingPreset::Quality:
+            c.max_gaussians      = 1000000u;
+            c.total_iterations   = 1600u;
+            c.batch_steps        = 4u;
+            c.backend            = IGS_BACKEND_SIMD_BUTTERFLY;
+            c.loss_mode          = IGS_LOSS_STANDARD;
+            c.active_tiles_ratio = 1.0f;
+            c.compact_box_mult   = 0.7f;
+            c.lambda_dssim       = 0.65f;
+            c.lambda_l2          = 15.0f;
+            c.max_image_dim      = 1600;
+            c.sample_bbox_faces  = true;
+            break;
+    }
+    return c;
+}
 
 class InstantGSEngine {
 public:
@@ -258,6 +310,7 @@ public:
     IGSEngineStatsC get_stats() const;
     bool get_default_camera(IGSCameraParams& out_cam) const;
     std::string device_name() const;
+    double structure_tensor_time_sec() const;
     const std::string& last_error() const;
 
 private:

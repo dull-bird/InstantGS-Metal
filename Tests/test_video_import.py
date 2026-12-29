@@ -73,8 +73,9 @@ class ReconstructionTest(unittest.TestCase):
             write_scene(self.pred, self.root, 20000)
 
     def test_quality_presets(self):
-        for steps, preset, capacity in [(100, "fast", "20224"), (800, "fast", "300000"),
-                                        (3500, "quality", "500000")]:
+        for steps, preset, capacity, no_bbox in [(100, "fast", "20224", True),
+                                                 (800, "fast", "300000", False),
+                                                 (1600, "quality", "500000", False)]:
             for name in ("preview.png", "model.ply"):
                 (self.root / name).write_bytes(b"test")
             count = 20000 if steps == 100 else 24000
@@ -85,6 +86,7 @@ class ReconstructionTest(unittest.TestCase):
                 command = run.call_args.args[0]
                 self.assertEqual(command[command.index("--preset") + 1], preset)
                 self.assertEqual(command[command.index("--max-gaussians") + 1], capacity)
+                self.assertEqual("--no-sample-bbox-faces" in command, no_bbox)
 
     def test_density_window(self):
         with self.assertRaisesRegex(ValueError, "fixed-density"):

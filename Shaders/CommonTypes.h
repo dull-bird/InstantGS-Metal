@@ -48,11 +48,23 @@ IGS_CONSTEXPR uint32_t IGS_RADIX_THREADS       = 256u;
 IGS_CONSTEXPR uint32_t IGS_RADIX_ITEMS_PER_THR = 8u;
 IGS_CONSTEXPR uint32_t IGS_RADIX_BLOCK_PAIRS   = 2048u; // 256 threads * 8 pairs/thread
 IGS_CONSTEXPR uint32_t IGS_RADIX_24BIT_MAX_TILES = 1024u;
-IGS_CONSTEXPR float    IGS_EWA_BLUR_EPS     = 0.3f;
-IGS_CONSTEXPR float    IGS_MIN_ALPHA        = 1.0f / 255.0f;
-IGS_CONSTEXPR float    IGS_MAX_ALPHA        = 0.99f;
-IGS_CONSTEXPR float    IGS_LOG2_E           = 1.4426950408889634f;
-IGS_CONSTEXPR float    IGS_MIN_POWER_CUTOFF = -5.55f; // exp(-5.55) = 0.003887 < 1/255
+IGS_CONSTEXPR float    IGS_EWA_BLUR_EPS        = 0.1f;
+IGS_CONSTEXPR float    IGS_MIN_ALPHA           = 1.0f / 256.0f;
+IGS_CONSTEXPR float    IGS_MAX_ALPHA           = 255.0f / 256.0f;
+IGS_CONSTEXPR float    IGS_STOP_TRANSMITTANCE  = 1.0f / 8192.0f;
+IGS_CONSTEXPR float    IGS_LOG2_E              = 1.4426950408889634f;
+IGS_CONSTEXPR float    IGS_MIN_POWER_CUTOFF    = -5.54517744f; // -ln(256), exp(-5.54517744) = 1/256
+IGS_CONSTEXPR float    IGS_NEAR_PLANE          = 0.2f;
+IGS_CONSTEXPR uint32_t IGS_MAX_BATCH_VIEWS     = 8u;
+IGS_CONSTEXPR uint32_t IGS_PROBE_AXIS_CELLS    = 3u;
+IGS_CONSTEXPR uint32_t IGS_PROBE_PLANE_CELLS   = 9u;
+IGS_CONSTEXPR uint32_t IGS_PROBE_CELLS         = 27u;
+IGS_CONSTEXPR uint32_t IGS_SPLIT_K_MAX         = 65535u;
+IGS_CONSTEXPR float    IGS_SQRT12              = 3.4641016151377544f;
+IGS_CONSTEXPR float    IGS_OPACITY_CEILING     = 0.8f;
+IGS_CONSTEXPR uint32_t IGS_BBOX_GRID           = 16u;
+IGS_CONSTEXPR float    IGS_BBOX_OPACITY        = 0.05f;
+IGS_CONSTEXPR float    IGS_PCD_INIT_OPACITY    = 0.2f;
 
 // SH basis constants (real orthonormal spherical harmonics up to degree 3)
 IGS_CONSTEXPR float IGS_SH_C0   = 0.28209479177387814f;
@@ -90,8 +102,8 @@ enum IGSBackwardBackend : uint32_t {
 
 // Loss modes
 enum IGSLossMode : uint32_t {
-    IGS_LOSS_STANDARD   = 0u, // 0.8 * L1 + 0.2 * D-SSIM
-    IGS_LOSS_EDGE_AWARE = 1u  // Standard + Charbonnier 3x3 Laplacian edge residual
+    IGS_LOSS_STANDARD   = 0u, // Official 3x3 fused L1 + D-SSIM + L2
+    IGS_LOSS_EDGE_AWARE = 1u  // Legacy 11x11 D-SSIM + Charbonnier 3x3 Laplacian edge residual
 };
 
 // Background modes
@@ -298,6 +310,107 @@ struct alignas(16) IGSSuperTileViewParams {
 IGS_STATIC_ASSERT(sizeof(IGSSuperTileViewParams) == 16, "IGSSuperTileViewParams must be 16 bytes");
 
 // -----------------------------------------------------------------------------
+// Official InstantGS Faithful Port Structures (All 16B-Aligned)
+// -----------------------------------------------------------------------------
+
+// Per-splat projected 2D covariance, depth, and maxT hit flag (32 bytes = 2 x 16B)
+struct alignas(16) IGSCov2DDepth {
+    float cov_xx, cov_xy, cov_yy, depth;
+    float maxT_hit, pad0, pad1, pad2;
+};
+IGS_STATIC_ASSERT(sizeof(IGSCov2DDepth) == 32, "IGSCov2DDepth must be 32 bytes");
+
+// Official per-Gaussian densification window stats (16 bytes = 1 x 16B)
+// flags_and_moment_start: bit 0 = ever_visible, bits [1..31] = moment_start_step
+struct alignas(16) IGSOfficialDensifyStats {
+    float    xyz_grad_accum;
+    float    xyz_grad_accum_abs;
+    uint32_t denom;
+    uint32_t flags_and_moment_start;
+};
+IGS_STATIC_ASSERT(sizeof(IGSOfficialDensifyStats) == 16, "IGSOfficialDensifyStats must be 16 bytes");
+
+// Official per-Gaussian structure frequency statistics (16 bytes = 1 x 16B)
+struct alignas(16) IGSOfficialFreqStats {
+    uint16_t split_k[3];
+    uint16_t accum_view_count;
+    uint16_t eta_high_count;
+    uint16_t eta_low_count;
+    uint32_t pad0;
+};
+IGS_STATIC_ASSERT(sizeof(IGSOfficialFreqStats) == 16, "IGSOfficialFreqStats must be 16 bytes");
+
+// Official per-probe-cell hit counter (8 bytes; 27 cells = 216B per probe slot)
+struct IGSProbeCount {
+    uint32_t seen;
+    uint32_t high;
+};
+IGS_STATIC_ASSERT(sizeof(IGSProbeCount) == 8, "IGSProbeCount must be 8 bytes");
+
+// Per-Gaussian accumulated 3D gradients across a multi-view batch (64 bytes = 4 x 16B)
+struct alignas(16) IGSBatchGrad3D {
+    float d_px, d_py, d_pz, d_opacity_raw;
+    float d_sx, d_sy, d_sz, pad0;
+    float d_qx, d_qy, d_qz, d_qw;
+    float d_dc_r, d_dc_g, d_dc_b, pad1;
+};
+IGS_STATIC_ASSERT(sizeof(IGSBatchGrad3D) == 64, "IGSBatchGrad3D must be 64 bytes");
+
+// Per-Gaussian accumulated SH AC gradients across a multi-view batch (192 bytes = 12 x 16B)
+struct alignas(16) IGSSHBatchGrad {
+    float g[48]; // 15 bands * 3 RGB = 45 active, padded to 48
+};
+IGS_STATIC_ASSERT(sizeof(IGSSHBatchGrad) == 192, "IGSSHBatchGrad must be 192 bytes");
+
+// Per-Gaussian FP32 per-band RGB Adam moments for SH AC (240 bytes = 15 x 16B)
+// Matches official ADAM::e4m3::sharedSecondMomentStep: RGB share one second moment v[band].
+struct alignas(16) IGSSHAdamBandMoments {
+    float m[45];
+    float v[15];
+};
+IGS_STATIC_ASSERT(sizeof(IGSSHAdamBandMoments) == 240, "IGSSHAdamBandMoments must be 240 bytes");
+
+// Official per-step training configuration uniform buffer (176 bytes = 11 x 16B)
+struct alignas(16) IGSOfficialStepParams {
+    uint32_t num_gaussians, sh_degree, adam_step, batch_size;
+    uint32_t collect_densify_stats, collect_freq_stats, use_sparse_adam, use_probes;
+    float bg_r, bg_g, bg_b, compact_box_mult;
+    float loss_l1_weight, loss_dssim_weight, loss_l2_weight, loss_c1;
+    float loss_c2, active_tiles_ratio, xyz_step, dc_step;
+    float opacity_step, scale_step, rotation_step, sh_step;
+    float opacity_raw_lr, scale_raw_lr, inv_bc2_sqrt, beta1;
+    float beta2, eps, entropy_weight, scale_reg;
+    float entropy_prob_cutoff, penalty_limit, ema_weight, freq_opacity_thresh;
+    float freq_grad_thresh2, freq_transmittance_thresh, eta_high_thresh, eta_low_thresh;
+    float probe_radius, pad0, pad1, pad2;
+};
+IGS_STATIC_ASSERT(sizeof(IGSOfficialStepParams) == 176, "IGSOfficialStepParams must be 176 bytes");
+
+// Per-view frequency / probe camera metadata (80 bytes = 5 x 16B)
+struct alignas(16) IGSFreqViewMeta {
+    float r00, r01, r02, r10;
+    float r11, r12, r20, r21;
+    float r22, fx, fy, cx;
+    float cy, limx, limy, grad_scale;
+    uint32_t st_w, st_h, seed0, seed1;
+};
+IGS_STATIC_ASSERT(sizeof(IGSFreqViewMeta) == 80, "IGSFreqViewMeta must be 80 bytes");
+
+IGS_INLINE uint32_t igs_official_ever_visible(uint32_t flags_and_start) {
+    return flags_and_start & 1u;
+}
+IGS_INLINE uint32_t igs_official_moment_start(uint32_t flags_and_start) {
+    return flags_and_start >> 1u;
+}
+IGS_INLINE uint32_t igs_official_pack_flags_start(uint32_t ever_visible, uint32_t moment_start) {
+    return (ever_visible & 1u) | (moment_start << 1u);
+}
+
+IGS_INLINE uint32_t igs_probe_cell_x(uint32_t idx) { return idx / 9u; }
+IGS_INLINE uint32_t igs_probe_cell_y(uint32_t idx) { return (idx / 3u) % 3u; }
+IGS_INLINE uint32_t igs_probe_cell_z(uint32_t idx) { return idx % 3u; }
+
+// -----------------------------------------------------------------------------
 // Shared Pure-Math Helpers (Valid in BOTH Metal 3.1 MSL and C++20!)
 // -----------------------------------------------------------------------------
 
@@ -443,6 +556,36 @@ IGS_INLINE uint32_t igs_morton3d_30bit(float norm_x, float norm_y, float norm_z)
            (igs_expand_bits_10_to_30(qy) << 1u) |
             igs_expand_bits_10_to_30(qz);
 }
+
+#if !defined(__METAL_VERSION__)
+// Official 63-bit 3D Morton code (21 bits per axis -> bits [62:0], matching densification_kernels.cu)
+IGS_INLINE uint64_t igs_expand_bits_21_to_63(uint64_t v) {
+    v &= 0x1FFFFFull;
+    v = (v | (v << 32u)) & 0x001F00000000FFFFull;
+    v = (v | (v << 16u)) & 0x001F0000FF0000FFull;
+    v = (v | (v <<  8u)) & 0x100F00F00F00F00Full;
+    v = (v | (v <<  4u)) & 0x10C30C30C30C30C3ull;
+    v = (v | (v <<  2u)) & 0x1249249249249249ull;
+    return v;
+}
+
+IGS_INLINE uint64_t igs_morton3d_63bit(float x, float y, float z,
+                                       const float mn[3], const float mx[3]) {
+    constexpr float kMaxAxis = float((1ull << 21u) - 1ull);
+    const float p[3] = {x, y, z};
+    uint64_t code = 0ull;
+    for (int c = 0; c < 3; ++c) {
+        float denom = mx[c] - mn[c];
+        if (denom < 1e-12f) denom = 1e-12f;
+        float q = (p[c] - mn[c]) * (kMaxAxis / denom);
+        int64_t v = int64_t(q);
+        if (v < 0) v = 0;
+        if (v > int64_t((1ull << 21u) - 1ull)) v = int64_t((1ull << 21u) - 1ull);
+        code |= igs_expand_bits_21_to_63(uint64_t(v)) << uint64_t(c);
+    }
+    return code;
+}
+#endif
 
 // Numerically stable sigmoid and logit helpers
 IGS_INLINE float igs_sigmoid(float x) {

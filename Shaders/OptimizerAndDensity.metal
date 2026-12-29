@@ -1066,3 +1066,709 @@ kernel void kCoherenceGatedSplitAndClone(
     adam_slots[child_slot]    = IGSAdamContinuousSlot{};
     densify_stats[child_slot] = IGSDensifyStats{};
 }
+
+// =============================================================================
+// Official InstantGS Faithful Port Kernels (Multi-View Batch + Probes + Adam)
+// =============================================================================
+
+inline float igs_hash_uniform01(uint32_t h) {
+    return float(h >> 8u) * (1.0f / 16777216.0f);
+}
+
+inline float2 igs_hash_normal2(uint32_t seed0, uint32_t seed1, uint32_t idx) {
+    uint32_t h1 = igs_pcg32_hash(idx ^ seed0);
+    uint32_t h2 = igs_pcg32_hash(idx ^ seed1);
+    float u1 = max(1e-7f, 1.0f - igs_hash_uniform01(h1));
+    float u2 = igs_hash_uniform01(h2);
+    float r = sqrt(-2.0f * log(u1));
+    float a = 6.2831853071795864f * u2;
+    return float2(r * cos(a), r * sin(a));
+}
+
+inline float igs_zero_padded_bilinear_half(
+    device const half* st_map, int32_t W, int32_t H, float x, float y)
+{
+    float fx0 = floor(x), fy0 = floor(y);
+    int32_t x0 = int32_t(fx0), y0 = int32_t(fy0);
+    float wx1 = x - fx0, wy1 = y - fy0;
+    float sum = 0.0f;
+    for (int32_t dy = 0; dy <= 1; ++dy) {
+        int32_t yy = y0 + dy;
+        if (yy < 0 || yy >= H) continue;
+        float wy = (dy != 0) ? wy1 : (1.0f - wy1);
+        for (int32_t dx = 0; dx <= 1; ++dx) {
+            int32_t xx = x0 + dx;
+            if (xx < 0 || xx >= W) continue;
+            float wx = (dx != 0) ? wx1 : (1.0f - wx1);
+            sum += (wy * wx) * float(st_map[size_t(yy) * size_t(W) + size_t(xx)]);
+        }
+    }
+    return sum + 1e-5f;
+}
+
+inline float igs_zero_padded_img_grad_mag(
+    device const float* dL_dpixel, int32_t W, int32_t H, float x, float y)
+{
+    float fx0 = floor(x), fy0 = floor(y);
+    int32_t x0 = int32_t(fx0), y0 = int32_t(fy0);
+    float wx1 = x - fx0, wy1 = y - fy0;
+    float sum = 0.0f;
+    for (int32_t dy = 0; dy <= 1; ++dy) {
+        int32_t yy = y0 + dy;
+        if (yy < 0 || yy >= H) continue;
+        float wy = (dy != 0) ? wy1 : (1.0f - wy1);
+        for (int32_t dx = 0; dx <= 1; ++dx) {
+            int32_t xx = x0 + dx;
+            if (xx < 0 || xx >= W) continue;
+            float wx = (dx != 0) ? wx1 : (1.0f - wx1);
+            float w = wy * wx;
+            size_t base = (size_t(yy) * size_t(W) + size_t(xx)) * 3u;
+            sum += w * (fabs(dL_dpixel[base + 0u]) + fabs(dL_dpixel[base + 1u]) + fabs(dL_dpixel[base + 2u]));
+        }
+    }
+    return sum;
+}
+
+inline float igs_proj_axis_len_sq(
+    const thread float Rt[9], float3 sc, int j,
+    float J00, float J02, float J11, float J12)
+{
+    float s = (j == 0) ? sc.x : ((j == 1) ? sc.y : sc.z);
+    float axx = Rt[0 + j] * s;
+    float axy = Rt[3 + j] * s;
+    float axz = Rt[6 + j] * s;
+    float u = J00 * axx + J02 * axz;
+    float v = J11 * axy + J12 * axz;
+    return u * u + v * v + 1e-8f;
+}
+
+inline void igs_eval_sh_basis_and_grad(
+    uint32_t sh_degree,
+    float3 d,
+    thread float basis[15],
+    thread float3 dbasis[15])
+{
+    float x = d.x, y = d.y, z = d.z;
+    if (sh_degree >= 1u) {
+        basis[0] = -IGS_SH_C1 * y;  dbasis[0] = float3(0.0f, -IGS_SH_C1, 0.0f);
+        basis[1] =  IGS_SH_C1 * z;  dbasis[1] = float3(0.0f, 0.0f, IGS_SH_C1);
+        basis[2] = -IGS_SH_C1 * x;  dbasis[2] = float3(-IGS_SH_C1, 0.0f, 0.0f);
+        if (sh_degree >= 2u) {
+            float xx = x * x, yy = y * y, zz = z * z;
+            float xy = x * y, yz = y * z, xz = x * z;
+            basis[3] = IGS_SH_C2_0 * xy;                    dbasis[3] = IGS_SH_C2_0 * float3(y, x, 0.0f);
+            basis[4] = IGS_SH_C2_1 * yz;                    dbasis[4] = IGS_SH_C2_1 * float3(0.0f, z, y);
+            basis[5] = IGS_SH_C2_2 * (2.0f * zz - xx - yy); dbasis[5] = IGS_SH_C2_2 * float3(-2.0f * x, -2.0f * y, 4.0f * z);
+            basis[6] = IGS_SH_C2_3 * xz;                    dbasis[6] = IGS_SH_C2_3 * float3(z, 0.0f, x);
+            basis[7] = IGS_SH_C2_4 * (xx - yy);             dbasis[7] = IGS_SH_C2_4 * float3(2.0f * x, -2.0f * y, 0.0f);
+            if (sh_degree >= 3u) {
+                basis[8]  = IGS_SH_C3_0 * y * (3.0f * xx - yy);
+                dbasis[8] = IGS_SH_C3_0 * float3(6.0f * xy, 3.0f * (xx - yy), 0.0f);
+                basis[9]  = IGS_SH_C3_1 * xy * z;
+                dbasis[9] = IGS_SH_C3_1 * float3(yz, xz, xy);
+                basis[10] = IGS_SH_C3_2 * y * (4.0f * zz - xx - yy);
+                dbasis[10]= IGS_SH_C3_2 * float3(-2.0f * xy, 4.0f * zz - xx - 3.0f * yy, 8.0f * yz);
+                basis[11] = IGS_SH_C3_3 * z * (2.0f * zz - 3.0f * xx - 3.0f * yy);
+                dbasis[11]= IGS_SH_C3_3 * float3(-6.0f * xz, -6.0f * yz, 3.0f * (2.0f * zz - xx - yy));
+                basis[12] = IGS_SH_C3_4 * x * (4.0f * zz - xx - yy);
+                dbasis[12]= IGS_SH_C3_4 * float3(4.0f * zz - 3.0f * xx - yy, -2.0f * xy, 8.0f * xz);
+                basis[13] = IGS_SH_C3_5 * z * (xx - yy);
+                dbasis[13]= IGS_SH_C3_5 * float3(2.0f * xz, -2.0f * yz, xx - yy);
+                basis[14] = IGS_SH_C3_6 * x * (xx - 3.0f * yy);
+                dbasis[14]= IGS_SH_C3_6 * float3(3.0f * (xx - yy), -6.0f * xy, 0.0f);
+            }
+        }
+    }
+}
+
+// 1. Zero multi-view batch accumulation buffers before views 0..B-1
+kernel void kZeroBatchGrads(
+    device IGSBatchGrad3D* batch_grad3d      [[buffer(0)]],
+    device IGSSHBatchGrad* batch_sh_grad     [[buffer(1)]],
+    device uint32_t*       view_vis_bits     [[buffer(2)]],
+    device uint32_t*       view_grad_nonzero [[buffer(3)]],
+    device uint32_t*       entropy_counts    [[buffer(4)]],
+    constant uint32_t&     num_gaussians     [[buffer(5)]],
+    constant uint32_t&     zero_sh           [[buffer(6)]],
+    uint32_t               gid               [[thread_position_in_grid]])
+{
+    if (gid < IGS_MAX_BATCH_VIEWS) {
+        entropy_counts[gid] = 0u;
+    }
+    if (gid >= num_gaussians) return;
+    batch_grad3d[gid] = IGSBatchGrad3D{};
+    if (zero_sh != 0u && batch_sh_grad != nullptr) {
+        batch_sh_grad[gid] = IGSSHBatchGrad{};
+    }
+    view_vis_bits[gid] = 0u;
+    view_grad_nonzero[gid] = 0u;
+}
+
+// 2. Official frequency statistics + 3x3x3 spatial probes (run BEFORE kAccumulateViewBackward3D!)
+kernel void kUpdateFreqStatsOfficial(
+    device const IGSGaussian3D*        gaussians      [[buffer(0)]],
+    device const IGSProjectedGaussian* projected      [[buffer(1)]],
+    device const IGSCov2DDepth*        cov2d_depth    [[buffer(2)]],
+    device const IGSGrad2D*            grad2d         [[buffer(3)]],
+    device const half*                 st_map         [[buffer(4)]],
+    device const float*                dL_dpixel      [[buffer(5)]],
+    device IGSOfficialFreqStats*       freq_stats     [[buffer(6)]],
+    device IGSProbeCount*              probe_count    [[buffer(7)]],
+    device float*                      probe_lossgrad [[buffer(8)]],
+    device const uint32_t*             probe_slots    [[buffer(9)]],
+    constant IGSFreqViewMeta&          vm             [[buffer(10)]],
+    constant IGSOfficialStepParams&    params         [[buffer(11)]],
+    uint32_t                           gid            [[thread_position_in_grid]])
+{
+    if (gid >= params.num_gaussians) return;
+    IGSProjectedGaussian sp = projected[gid];
+    if (sp.tile_count == 0u) return;
+    IGSCov2DDepth cd = cov2d_depth[gid];
+    if (cd.maxT_hit == 0.0f) return;
+
+    IGSGaussian3D g = gaussians[gid];
+    if ((igs_meta_flags(g.meta) & IGS_FLAG_ALIVE) == 0u) return;
+    float op = igs_sigmoid(g.opacity_raw);
+    if (!(op > params.freq_opacity_thresh)) return;
+
+    IGSGrad2D g2 = grad2d[gid];
+    float gx_ndc = g2.d_mean_x * 0.5f * float(vm.st_w);
+    float gy_ndc = g2.d_mean_y * 0.5f * float(vm.st_h);
+    if (!(gx_ndc * gx_ndc + gy_ndc * gy_ndc > params.freq_grad_thresh2)) return;
+
+    float4 q = normalize(float4(g.qx, g.qy, g.qz, g.qw));
+    float qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+    float Rl[9] = {
+        1.0f - 2.0f * (qy * qy + qz * qz), 2.0f * (qx * qy - qw * qz),        2.0f * (qx * qz + qw * qy),
+        2.0f * (qx * qy + qw * qz),        1.0f - 2.0f * (qx * qx + qz * qz), 2.0f * (qy * qz - qw * qx),
+        2.0f * (qx * qz - qw * qy),        2.0f * (qy * qz + qw * qx),        1.0f - 2.0f * (qx * qx + qy * qy)
+    };
+    float Rv[9] = {vm.r00, vm.r01, vm.r02, vm.r10, vm.r11, vm.r12, vm.r20, vm.r21, vm.r22};
+    float Rt[9];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            Rt[i * 3 + j] = Rv[i * 3 + 0] * Rl[j] + Rv[i * 3 + 1] * Rl[3 + j] + Rv[i * 3 + 2] * Rl[6 + j];
+        }
+    }
+    float3 sc = exp(clamp(float3(g.sx, g.sy, g.sz), float3(-12.0f), float3(6.0f)));
+
+    // Jittered structure tensor frequency sample via Cholesky of 2D covariance
+    float2 eps = igs_hash_normal2(vm.seed0, vm.seed1, gid);
+    float L11 = sqrt(max(cd.cov_xx, 1e-6f));
+    float L21 = cd.cov_xy / L11;
+    float L22 = sqrt(max(cd.cov_yy - L21 * L21, 1e-6f));
+    float sx = sp.mean_x + L11 * eps.x;
+    float sy = sp.mean_y + L21 * eps.x + L22 * eps.y;
+    float inv_wl = igs_zero_padded_bilinear_half(st_map, int32_t(vm.st_w), int32_t(vm.st_h), sx, sy);
+
+    float inv_z = 1.0f / max(IGS_NEAR_PLANE, cd.depth);
+    float rx = (sp.mean_x - vm.cx) / vm.fx;
+    float ry = (sp.mean_y - vm.cy) / vm.fy;
+    float J00 = vm.fx * inv_z;
+    float J02 = -J00 * clamp(rx, -vm.limx, vm.limx);
+    float J11 = vm.fy * inv_z;
+    float J12 = -J11 * clamp(ry, -vm.limy, vm.limy);
+
+    float a2[3];
+    for (int j = 0; j < 3; ++j) {
+        a2[j] = igs_proj_axis_len_sq(Rt, sc, j, J00, J02, J11, J12);
+    }
+
+    IGSOfficialFreqStats fs = freq_stats[gid];
+    if (fs.accum_view_count < 65535u) fs.accum_view_count += 1u;
+    for (int j = 0; j < 3; ++j) {
+        float eta = sqrt(a2[j]) * inv_wl;
+        uint32_t k = uint32_t(ceil(sqrt(max(eta, 1.0f))));
+        if (k > IGS_SPLIT_K_MAX) k = IGS_SPLIT_K_MAX;
+        fs.split_k[j] = uint16_t(max(uint32_t(fs.split_k[j]), k));
+    }
+    float eta_max = sqrt(max(a2[0], max(a2[1], a2[2]))) * inv_wl;
+    if (eta_max > params.eta_high_thresh) {
+        if (fs.eta_high_count < 65535u) fs.eta_high_count += 1u;
+    } else if (eta_max <= params.eta_low_thresh) {
+        if (fs.eta_low_count < 65535u) fs.eta_low_count += 1u;
+    }
+    freq_stats[gid] = fs;
+
+    // 3x3x3 anisotropic spatial probes matching statistics_kernels.cu
+    if (params.use_probes != 0u && probe_count != nullptr && probe_lossgrad != nullptr && probe_slots != nullptr) {
+        uint32_t pslot = probe_slots[gid];
+        float vec_x = (sp.mean_x - vm.cx) * (cd.depth / vm.fx);
+        float vec_y = (sp.mean_y - vm.cy) * (cd.depth / vm.fy);
+
+        for (uint32_t pid = 0u; pid < IGS_PROBE_CELLS; ++pid) {
+            float lx = float(int32_t(igs_probe_cell_x(pid)) - 1) * params.probe_radius * sc.x;
+            float ly = float(int32_t(igs_probe_cell_y(pid)) - 1) * params.probe_radius * sc.y;
+            float lz = float(int32_t(igs_probe_cell_z(pid)) - 1) * params.probe_radius * sc.z;
+
+            float pcx = vec_x + (Rt[0] * lx + Rt[1] * ly + Rt[2] * lz);
+            float pcy = vec_y + (Rt[3] * lx + Rt[4] * ly + Rt[5] * lz);
+            float pcz = cd.depth + (Rt[6] * lx + Rt[7] * ly + Rt[8] * lz);
+            if (!(pcz > IGS_NEAR_PLANE)) continue;
+
+            float inv_pcz = 1.0f / pcz;
+            float px_z = pcx * inv_pcz;
+            float py_z = pcy * inv_pcz;
+            float sxp = vm.fx * px_z + vm.cx;
+            float syp = vm.fy * py_z + vm.cy;
+            if (sxp < 0.0f || sxp >= float(vm.st_w) || syp < 0.0f || syp >= float(vm.st_h)) continue;
+
+            float p_inv_wl = igs_zero_padded_bilinear_half(st_map, int32_t(vm.st_w), int32_t(vm.st_h), sxp, syp);
+            float pJ00 = vm.fx * inv_pcz;
+            float pJ02 = -pJ00 * clamp(px_z, -vm.limx, vm.limx);
+            float pJ11 = vm.fy * inv_pcz;
+            float pJ12 = -pJ11 * clamp(py_z, -vm.limy, vm.limy);
+
+            float a_max = 0.0f;
+            for (int j = 0; j < 3; ++j) {
+                a_max = max(a_max, igs_proj_axis_len_sq(Rt, sc, j, pJ00, pJ02, pJ11, pJ12));
+            }
+            float p_eta_max = sqrt(a_max) * p_inv_wl;
+
+            size_t cell_idx = size_t(pslot) * IGS_PROBE_CELLS + size_t(pid);
+            IGSProbeCount pc = probe_count[cell_idx];
+            pc.seen += 1u;
+            if (p_eta_max > params.eta_high_thresh) pc.high += 1u;
+            probe_count[cell_idx] = pc;
+
+            float gmag = igs_zero_padded_img_grad_mag(dL_dpixel, int32_t(vm.st_w), int32_t(vm.st_h), sxp, syp);
+            probe_lossgrad[cell_idx] += gmag * vm.grad_scale;
+        }
+    }
+}
+
+// 3. Accumulate single-view 2D->3D + SH-position + AbsGS gradients into batch buffers
+//    Clears grad2d / d_color_abs / abs_mean2d after consuming so views 0..B-1 stay clean.
+kernel void kAccumulateViewBackward3D(
+    device const IGSGaussian3D*        gaussians         [[buffer(0)]],
+    device const IGSSHQuantCoeffs*     sh_quant          [[buffer(1)]],
+    device const IGSSHScaleBlock*      sh_scales         [[buffer(2)]],
+    device const IGSProjectedGaussian* projected         [[buffer(3)]],
+    device const IGSCov2DDepth*        cov2d_depth       [[buffer(4)]],
+    device IGSGrad2D*                  grad2d            [[buffer(5)]],
+    device float*                      d_color_abs       [[buffer(6)]],
+    device float*                      abs_mean2d        [[buffer(7)]],
+    device IGSBatchGrad3D*             batch_grad3d      [[buffer(8)]],
+    device IGSSHBatchGrad*             batch_sh_grad     [[buffer(9)]],
+    device IGSOfficialDensifyStats*    densify_stats     [[buffer(10)]],
+    device uint32_t*                   view_vis_bits     [[buffer(11)]],
+    device uint32_t*                   view_grad_nonzero [[buffer(12)]],
+    device atomic_uint*                entropy_counts    [[buffer(13)]],
+    constant IGSCameraParams&          cam               [[buffer(14)]],
+    constant IGSOfficialStepParams&    params            [[buffer(15)]],
+    constant uint32_t&                 view_in_batch     [[buffer(16)]],
+    uint32_t                           gid               [[thread_position_in_grid]],
+    uint32_t                           lane              [[thread_index_in_simdgroup]])
+{
+    bool in_range = (gid < params.num_gaussians);
+    IGSProjectedGaussian sp = in_range ? projected[gid] : IGSProjectedGaussian{};
+    bool visible = in_range && (sp.tile_count > 0u);
+
+    uint32_t vis_ballot = uint32_t(simd_vote::vote_t(simd_ballot(visible)));
+    if (vis_ballot != 0u && lane == uint32_t(ctz(vis_ballot)) && view_in_batch < IGS_MAX_BATCH_VIEWS) {
+        atomic_fetch_add_explicit(&entropy_counts[view_in_batch], uint32_t(popcount(vis_ballot)), memory_order_relaxed);
+    }
+
+    if (!visible) return;
+
+    IGSGrad2D g2 = grad2d[gid];
+    float abs_mx = abs_mean2d[gid * 2u + 0u];
+    float abs_my = abs_mean2d[gid * 2u + 1u];
+    grad2d[gid] = IGSGrad2D{};
+    d_color_abs[gid] = 0.0f;
+    abs_mean2d[gid * 2u + 0u] = 0.0f;
+    abs_mean2d[gid * 2u + 1u] = 0.0f;
+
+    view_vis_bits[gid] |= (1u << view_in_batch);
+
+    // Record NDC 2D & AbsGS densification stats
+    if (params.collect_densify_stats != 0u && densify_stats != nullptr) {
+        float half_w = 0.5f * float(cam.width);
+        float half_h = 0.5f * float(cam.height);
+        float gx = g2.d_mean_x * half_w;
+        float gy = g2.d_mean_y * half_h;
+        float ax = abs_mx * half_w;
+        float ay = abs_my * half_h;
+        IGSOfficialDensifyStats st = densify_stats[gid];
+        st.xyz_grad_accum     += sqrt(gx * gx + gy * gy);
+        st.xyz_grad_accum_abs += sqrt(ax * ax + ay * ay);
+        st.denom              += 1u;
+        st.flags_and_moment_start |= 1u; // ever_visible = 1
+        densify_stats[gid] = st;
+    }
+
+    float mag = fabs(g2.d_mean_x) + fabs(g2.d_mean_y) + fabs(g2.d_conic_a) + fabs(g2.d_conic_b)
+              + fabs(g2.d_conic_c) + fabs(g2.d_opacity)
+              + fabs(g2.d_color_r) + fabs(g2.d_color_g) + fabs(g2.d_color_b);
+    if (!(mag > 0.0f)) return;
+    view_grad_nonzero[gid] = 1u;
+
+    IGSGaussian3D g = gaussians[gid];
+    float tx = cam.r00 * g.px + cam.r01 * g.py + cam.r02 * g.pz + cam.tx;
+    float ty = cam.r10 * g.px + cam.r11 * g.py + cam.r12 * g.pz + cam.ty;
+    float tz = max(cam.z_near, cam.r20 * g.px + cam.r21 * g.py + cam.r22 * g.pz + cam.tz);
+    float inv_z  = 1.0f / tz;
+    float inv_z2 = inv_z * inv_z;
+
+    // Clamped RGB mask from Projection.metal stored in cov2d_depth.pad0
+    uint32_t clamp_bits = (cov2d_depth != nullptr) ? as_type<uint32_t>(cov2d_depth[gid].pad0) : 0u;
+    float3 dL_dRGB = float3(
+        ((clamp_bits & 1u) != 0u) ? 0.0f : g2.d_color_r,
+        ((clamp_bits & 2u) != 0u) ? 0.0f : g2.d_color_g,
+        ((clamp_bits & 4u) != 0u) ? 0.0f : g2.d_color_b);
+
+    IGSBatchGrad3D bg = batch_grad3d[gid];
+    float opa_sig = max(1e-8f, igs_sigmoid(g.opacity_raw));
+    float mip_scale = sp.opacity / opa_sig;
+    bg.d_opacity_raw += g2.d_opacity * mip_scale; // multiplied by sig*(1-sig) once in kOfficialSparseAdamStep
+    bg.d_dc_r        += IGS_SH_C0 * dL_dRGB.x;
+    bg.d_dc_g        += IGS_SH_C0 * dL_dRGB.y;
+    bg.d_dc_b        += IGS_SH_C0 * dL_dRGB.z;
+
+    // Official SH AC gradients + SH-to-position gradient (computeColorFromSHPositionGradient)
+    float3 sh_dpos = float3(0.0f);
+    if (params.sh_degree > 0u) {
+        float3 dir_raw = float3(g.px - cam.cam_x, g.py - cam.cam_y, g.pz - cam.cam_z);
+        float d2 = dot(dir_raw, dir_raw);
+        float inv_d = (d2 > 1e-20f) ? rsqrt(d2) : 0.0f;
+        float3 d = dir_raw * inv_d;
+
+        float basis[15] = {};
+        float3 dbasis[15] = {};
+        igs_eval_sh_basis_and_grad(params.sh_degree, d, basis, dbasis);
+
+        uint32_t num_ac_bands = (params.sh_degree + 1u) * (params.sh_degree + 1u) - 1u;
+        IGSSHQuantCoeffs q_slot = sh_quant[gid];
+        IGSSHScaleBlock  s_blk  = sh_scales[gid >> 5u];
+        IGSSHBatchGrad   shg    = batch_sh_grad[gid];
+        float3 dL_ddir = float3(0.0f);
+        for (uint32_t b = 0u; b < num_ac_bands; ++b) {
+            uint32_t idx = b * 3u;
+            shg.g[idx + 0u] += basis[b] * dL_dRGB.x;
+            shg.g[idx + 1u] += basis[b] * dL_dRGB.y;
+            shg.g[idx + 2u] += basis[b] * dL_dRGB.z;
+            float3 coeff = float3(
+                float(q_slot.q[idx + 0u]) * igs_e5m3_decode(s_blk.e5m3_scale[idx + 0u]),
+                float(q_slot.q[idx + 1u]) * igs_e5m3_decode(s_blk.e5m3_scale[idx + 1u]),
+                float(q_slot.q[idx + 2u]) * igs_e5m3_decode(s_blk.e5m3_scale[idx + 2u]));
+            dL_ddir += dbasis[b] * dot(coeff, dL_dRGB);
+        }
+        batch_sh_grad[gid] = shg;
+        sh_dpos = (dL_ddir - dot(d, dL_ddir) * d) * inv_d;
+    }
+
+    // 2D conic -> 3D covariance -> (pos, scale, quat) backward
+    float4 q_raw = float4(g.qx, g.qy, g.qz, g.qw);
+    float qn2 = dot(q_raw, q_raw);
+    if (qn2 > 1e-24f) {
+        float inv_qn = rsqrt(qn2);
+        float4 q = q_raw * inv_qn;
+        float3 r0 = float3(1.0f - 2.0f * (q.y * q.y + q.z * q.z), 2.0f * (q.x * q.y - q.w * q.z),        2.0f * (q.x * q.z + q.w * q.y));
+        float3 r1 = float3(2.0f * (q.x * q.y + q.w * q.z),        1.0f - 2.0f * (q.x * q.x + q.z * q.z), 2.0f * (q.y * q.z - q.w * q.x));
+        float3 r2 = float3(2.0f * (q.x * q.z - q.w * q.y),        2.0f * (q.y * q.z + q.w * q.x),        1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+
+        float3 sc = exp(clamp(float3(g.sx, g.sy, g.sz), float3(-12.0f), float3(6.0f)));
+        float3 m0 = r0 * sc, m1 = r1 * sc, m2 = r2 * sc;
+        float s00 = dot(m0, m0), s01 = dot(m0, m1), s02 = dot(m0, m2);
+        float s11 = dot(m1, m1), s12 = dot(m1, m2), s22 = dot(m2, m2);
+
+        float lim_x = 1.3f * cam.tan_fovx;
+        float lim_y = 1.3f * cam.tan_fovy;
+        float raw_ux = tx * inv_z, raw_uy = ty * inv_z;
+        float ix = (fabs(raw_ux) <= lim_x) ? 1.0f : 0.0f;
+        float iy = (fabs(raw_uy) <= lim_y) ? 1.0f : 0.0f;
+        float ux = clamp(raw_ux, -lim_x, lim_x);
+        float uy = clamp(raw_uy, -lim_y, lim_y);
+
+        float j00 = cam.fx * inv_z, j02 = -cam.fx * ux * inv_z;
+        float j11 = cam.fy * inv_z, j12 = -cam.fy * uy * inv_z;
+        float3 t0 = float3(j00 * cam.r00 + j02 * cam.r20, j00 * cam.r01 + j02 * cam.r21, j00 * cam.r02 + j02 * cam.r22);
+        float3 t1 = float3(j11 * cam.r10 + j12 * cam.r20, j11 * cam.r11 + j12 * cam.r21, j11 * cam.r12 + j12 * cam.r22);
+
+        float3 st0 = float3(s00 * t0.x + s01 * t0.y + s02 * t0.z, s01 * t0.x + s11 * t0.y + s12 * t0.z, s02 * t0.x + s12 * t0.y + s22 * t0.z);
+        float3 st1 = float3(s00 * t1.x + s01 * t1.y + s02 * t1.z, s01 * t1.x + s11 * t1.y + s12 * t1.z, s02 * t1.x + s12 * t1.y + s22 * t1.z);
+
+        float cov_xx = dot(t0, st0) + IGS_EWA_BLUR_EPS;
+        float cov_xy = dot(t0, st1);
+        float cov_yy = dot(t1, st1) + IGS_EWA_BLUR_EPS;
+        float det = max(1e-12f, cov_xx * cov_yy - cov_xy * cov_xy);
+        float inv_det = 1.0f / det;
+
+        float ca = cov_yy * inv_det, cb = -cov_xy * inv_det, cc = cov_xx * inv_det;
+        float e_term = ca * g2.d_conic_a + cb * g2.d_conic_b + cc * g2.d_conic_c;
+        float g00_2d = g2.d_conic_c * inv_det - ca * e_term;
+        float g11_2d = g2.d_conic_a * inv_det - cc * e_term;
+        float g01_2d = 0.5f * (-g2.d_conic_b * inv_det - 2.0f * cb * e_term);
+
+        float3 gt_tmp0 = g00_2d * t0 + g01_2d * t1;
+        float3 gt_tmp1 = g01_2d * t0 + g11_2d * t1;
+        float gs00 = t0.x * gt_tmp0.x + t1.x * gt_tmp1.x;
+        float gs01 = t0.x * gt_tmp0.y + t1.x * gt_tmp1.y;
+        float gs02 = t0.x * gt_tmp0.z + t1.x * gt_tmp1.z;
+        float gs11 = t0.y * gt_tmp0.y + t1.y * gt_tmp1.y;
+        float gs12 = t0.y * gt_tmp0.z + t1.y * gt_tmp1.z;
+        float gs22 = t0.z * gt_tmp0.z + t1.z * gt_tmp1.z;
+
+        float3 gt0 = 2.0f * (g00_2d * st0 + g01_2d * st1);
+        float3 gt1 = 2.0f * (g01_2d * st0 + g11_2d * st1);
+        float gj00 = dot(gt0, float3(cam.r00, cam.r01, cam.r02));
+        float gj02 = dot(gt0, float3(cam.r20, cam.r21, cam.r22));
+        float gj11 = dot(gt1, float3(cam.r10, cam.r11, cam.r12));
+        float gj12 = dot(gt1, float3(cam.r20, cam.r21, cam.r22));
+
+        float g_tx = cam.fx * inv_z * g2.d_mean_x - gj02 * cam.fx * inv_z2 * ix;
+        float g_ty = cam.fy * inv_z * g2.d_mean_y - gj12 * cam.fy * inv_z2 * iy;
+        float g_tz = -cam.fx * tx * inv_z2 * g2.d_mean_x
+                   -  cam.fy * ty * inv_z2 * g2.d_mean_y
+                   -  cam.fx * inv_z2 * gj00
+                   -  cam.fy * inv_z2 * gj11
+                   +  gj02 * cam.fx * ux * inv_z2 * (1.0f + ix)
+                   +  gj12 * cam.fy * uy * inv_z2 * (1.0f + iy);
+
+        bg.d_px += cam.r00 * g_tx + cam.r10 * g_ty + cam.r20 * g_tz + sh_dpos.x;
+        bg.d_py += cam.r01 * g_tx + cam.r11 * g_ty + cam.r21 * g_tz + sh_dpos.y;
+        bg.d_pz += cam.r02 * g_tx + cam.r12 * g_ty + cam.r22 * g_tz + sh_dpos.z;
+
+        float3 gm0 = 2.0f * (gs00 * m0 + gs01 * m1 + gs02 * m2);
+        float3 gm1 = 2.0f * (gs01 * m0 + gs11 * m1 + gs12 * m2);
+        float3 gm2 = 2.0f * (gs02 * m0 + gs12 * m1 + gs22 * m2);
+
+        bg.d_sx += (g.sx >= -12.0f && g.sx <= 6.0f) ? (gm0.x * m0.x + gm1.x * m1.x + gm2.x * m2.x) : 0.0f;
+        bg.d_sy += (g.sy >= -12.0f && g.sy <= 6.0f) ? (gm0.y * m0.y + gm1.y * m1.y + gm2.y * m2.y) : 0.0f;
+        bg.d_sz += (g.sz >= -12.0f && g.sz <= 6.0f) ? (gm0.z * m0.z + gm1.z * m1.z + gm2.z * m2.z) : 0.0f;
+
+        float3 gr0 = gm0 * sc, gr1 = gm1 * sc, gr2 = gm2 * sc;
+        float4 gq = 2.0f * float4(
+            q.y * (gr0.y + gr1.x) + q.z * (gr0.z + gr2.x) + q.w * (gr2.y - gr1.z) - 2.0f * q.x * (gr1.y + gr2.z),
+            q.x * (gr0.y + gr1.x) + q.z * (gr1.z + gr2.y) + q.w * (gr0.z - gr2.x) - 2.0f * q.y * (gr0.x + gr2.z),
+            q.x * (gr0.z + gr2.x) + q.y * (gr1.z + gr2.y) + q.w * (gr1.x - gr0.y) - 2.0f * q.z * (gr0.x + gr1.y),
+            q.x * (gr2.y - gr1.z) + q.y * (gr0.z - gr2.x) + q.z * (gr1.x - gr0.y));
+        float4 gq_raw = (gq - dot(gq, q) * q) * inv_qn;
+        bg.d_qx += gq_raw.x;
+        bg.d_qy += gq_raw.y;
+        bg.d_qz += gq_raw.z;
+        bg.d_qw += gq_raw.w;
+    } else {
+        bg.d_px += sh_dpos.x;
+        bg.d_py += sh_dpos.y;
+        bg.d_pz += sh_dpos.z;
+    }
+
+    batch_grad3d[gid] = bg;
+}
+
+// 4. Official Sparse Adam step (global-step bias correction, scale reg, opacity entropy, tail EMA)
+kernel void kOfficialSparseAdamStep(
+    device IGSGaussian3D*          gaussians         [[buffer(0)]],
+    device IGSAdamContinuousSlot*  adam_slots        [[buffer(1)]],
+    device const IGSBatchGrad3D*   batch_grad3d      [[buffer(2)]],
+    device const uint32_t*         view_vis_bits     [[buffer(3)]],
+    device const uint32_t*         view_grad_nonzero [[buffer(4)]],
+    device const uint32_t*         entropy_counts    [[buffer(5)]],
+    device float*                  ema_residuals     [[buffer(6)]], // [N * 4]: (opacity, sx, sy, sz)
+    constant IGSOfficialStepParams& params           [[buffer(7)]],
+    uint32_t                       gid               [[thread_position_in_grid]])
+{
+    if (gid >= params.num_gaussians) return;
+    IGSGaussian3D g = gaussians[gid];
+    if ((igs_meta_flags(g.meta) & IGS_FLAG_ALIVE) == 0u) return;
+
+    uint32_t vis_mask = view_vis_bits[gid];
+    bool any_vis = (vis_mask != 0u);
+    bool has_grad = (view_grad_nonzero[gid] != 0u);
+    bool skip_main = (params.use_sparse_adam != 0u) && (!any_vis || !has_grad);
+
+    float opacity_entropy = 0.0f;
+    bool opacity_only = false;
+    if (params.entropy_weight != 0.0f && any_vis) {
+        float p = igs_sigmoid(g.opacity_raw);
+        if (!(p <= params.entropy_prob_cutoff || p >= 1.0f - params.entropy_prob_cutoff)) {
+            float inv_cnt_sum = 0.0f;
+            for (uint32_t v = 0u; v < params.batch_size; ++v) {
+                if ((vis_mask >> v) & 1u) {
+                    uint32_t c = entropy_counts[v];
+                    if (c > 0u) inv_cnt_sum += 1.0f / float(c);
+                }
+            }
+            if (inv_cnt_sum > 0.0f) {
+                opacity_entropy = params.entropy_weight * inv_cnt_sum * (p * (1.0f - p) * (-g.opacity_raw));
+                if (skip_main) opacity_only = true;
+            }
+        }
+    }
+
+    if (skip_main && !opacity_only) return;
+
+    IGSAdamContinuousSlot slot = adam_slots[gid];
+    IGSBatchGrad3D bg = batch_grad3d[gid];
+    float b1 = params.beta1;
+    float b2 = params.beta2;
+    float one_m_b1 = 1.0f - b1;
+    float one_m_b2 = 1.0f - b2;
+    float inv_bc2 = params.inv_bc2_sqrt;
+    float eps = params.eps;
+
+    if (!skip_main) {
+        float sig = igs_sigmoid(g.opacity_raw);
+        float grad_vec[14] = {
+            bg.d_px, bg.d_py, bg.d_pz,
+            bg.d_opacity_raw * sig * (1.0f - sig),
+            bg.d_sx, bg.d_sy, bg.d_sz,
+            bg.d_qx, bg.d_qy, bg.d_qz, bg.d_qw,
+            bg.d_dc_r, bg.d_dc_g, bg.d_dc_b
+        };
+        float p_vec[14] = {
+            g.px, g.py, g.pz, g.opacity_raw,
+            g.sx, g.sy, g.sz,
+            g.qx, g.qy, g.qz, g.qw,
+            g.dc_r, g.dc_g, g.dc_b
+        };
+        float step_sz[14] = {
+            params.xyz_step, params.xyz_step, params.xyz_step,
+            params.opacity_step,
+            params.scale_step, params.scale_step, params.scale_step,
+            params.rotation_step, params.rotation_step, params.rotation_step, params.rotation_step,
+            params.dc_step, params.dc_step, params.dc_step
+        };
+
+        float old_opa = g.opacity_raw;
+        float old_s[3] = {g.sx, g.sy, g.sz};
+
+        for (uint32_t f = 0u; f < 14u; ++f) {
+            float m_new = b1 * slot.m[f] + one_m_b1 * grad_vec[f];
+            float v_new = b2 * slot.v[f] + one_m_b2 * (grad_vec[f] * grad_vec[f]);
+            slot.m[f] = m_new;
+            slot.v[f] = v_new;
+            float inv_denom = 1.0f / (sqrt(max(0.0f, v_new)) * inv_bc2 + eps);
+            float next_val = p_vec[f] - step_sz[f] * m_new * inv_denom;
+            if (f >= 4u && f <= 6u && params.scale_reg != 0.0f) {
+                float pen = clamp(params.scale_reg * exp(p_vec[f]) * inv_denom,
+                                  -params.penalty_limit, params.penalty_limit);
+                next_val -= params.scale_raw_lr * pen;
+            }
+            if (f == 3u && opacity_entropy != 0.0f) {
+                float pen = clamp(opacity_entropy * inv_denom,
+                                  -params.penalty_limit, params.penalty_limit);
+                next_val -= params.opacity_raw_lr * pen;
+            }
+            p_vec[f] = next_val;
+        }
+        slot.step_count += 1u;
+        adam_slots[gid] = slot;
+
+        g.px = p_vec[0]; g.py = p_vec[1]; g.pz = p_vec[2];
+        g.opacity_raw = clamp(p_vec[3], -15.0f, 15.0f);
+        g.sx = p_vec[4]; g.sy = p_vec[5]; g.sz = p_vec[6];
+        g.qx = p_vec[7]; g.qy = p_vec[8]; g.qz = p_vec[9]; g.qw = p_vec[10];
+        g.dc_r = p_vec[11]; g.dc_g = p_vec[12]; g.dc_b = p_vec[13];
+        g.meta = igs_pack_meta(igs_meta_flags(g.meta), params.adam_step);
+        gaussians[gid] = g;
+
+        if (params.ema_weight > 0.0f && ema_residuals != nullptr) {
+            size_t ebase = size_t(gid) * 4u;
+            ema_residuals[ebase + 0u] -= (g.opacity_raw - old_opa) * params.ema_weight;
+            ema_residuals[ebase + 1u] -= (g.sx - old_s[0]) * params.ema_weight;
+            ema_residuals[ebase + 2u] -= (g.sy - old_s[1]) * params.ema_weight;
+            ema_residuals[ebase + 3u] -= (g.sz - old_s[2]) * params.ema_weight;
+        }
+    } else if (opacity_only) {
+        // Entropy-only opacity step matching backward_step.cu
+        float old_opa = g.opacity_raw;
+        float m_new = b1 * slot.m[3];
+        float v_new = b2 * slot.v[3];
+        slot.m[3] = m_new;
+        slot.v[3] = v_new;
+        float inv_denom = 1.0f / (sqrt(max(0.0f, v_new)) * inv_bc2 + eps);
+        float next_opa = old_opa - params.opacity_step * m_new * inv_denom;
+        float pen = clamp(opacity_entropy * inv_denom, -params.penalty_limit, params.penalty_limit);
+        next_opa -= params.opacity_raw_lr * pen;
+        g.opacity_raw = clamp(next_opa, -15.0f, 15.0f);
+        adam_slots[gid] = slot;
+        gaussians[gid] = g;
+        if (params.ema_weight > 0.0f && ema_residuals != nullptr) {
+            ema_residuals[size_t(gid) * 4u + 0u] -= (g.opacity_raw - old_opa) * params.ema_weight;
+        }
+    }
+}
+
+// 5. Official per-band RGB Adam update for 32-Gaussian Block-INT8 SH AC (shared v[band])
+kernel void kUpdateOfficialSHBlocks(
+    device IGSSHQuantCoeffs*        sh_quant          [[buffer(0)]],
+    device IGSSHScaleBlock*         sh_scales         [[buffer(1)]],
+    device IGSSHAdamBandMoments*    sh_adam_moments   [[buffer(2)]],
+    device const IGSSHBatchGrad*    batch_sh_grad     [[buffer(3)]],
+    device const IGSGaussian3D*     gaussians         [[buffer(4)]],
+    device const uint32_t*          view_vis_bits     [[buffer(5)]],
+    device const uint32_t*          view_grad_nonzero [[buffer(6)]],
+    constant IGSOfficialStepParams& params            [[buffer(7)]],
+    uint32_t                        tg_id             [[threadgroup_position_in_grid]],
+    uint32_t                        sg_id             [[simdgroup_index_in_threadgroup]],
+    uint32_t                        lane              [[thread_index_in_simdgroup]])
+{
+    if (params.sh_degree == 0u) return;
+    const uint32_t block_id = tg_id * 8u + sg_id;
+    const uint32_t max_blocks = (params.num_gaussians + 31u) >> 5u;
+    if (block_id >= max_blocks) return;
+
+    const uint32_t gid = (block_id << 5u) | lane;
+    const bool in_range = (gid < params.num_gaussians);
+    const bool alive = in_range && ((igs_meta_flags(gaussians[gid].meta) & IGS_FLAG_ALIVE) != 0u);
+    const bool active = alive && (view_vis_bits[gid] != 0u) && (view_grad_nonzero[gid] != 0u);
+
+    if (uint32_t(simd_vote::vote_t(simd_ballot(active))) == 0u) return;
+
+    const uint32_t num_ac_bands = (params.sh_degree + 1u) * (params.sh_degree + 1u) - 1u;
+    const float b1 = params.beta1;
+    const float b2 = params.beta2;
+    const float one_m_b1 = 1.0f - b1;
+    const float m2_weight = (1.0f - b2) * (1.0f / 3.0f);
+    const float inv_bc2 = params.inv_bc2_sqrt;
+    const float eps = params.eps;
+
+    IGSSHQuantCoeffs q_slot = alive ? sh_quant[gid] : IGSSHQuantCoeffs{};
+    IGSSHScaleBlock  s_blk  = sh_scales[block_id];
+    IGSSHBatchGrad   shg    = active ? batch_sh_grad[gid] : IGSSHBatchGrad{};
+    IGSSHAdamBandMoments mom = alive ? sh_adam_moments[gid] : IGSSHAdamBandMoments{};
+
+    for (uint32_t b = 0u; b < num_ac_bands; ++b) {
+        uint32_t idx = b * 3u;
+        float w[3];
+        for (uint32_t ch = 0u; ch < 3u; ++ch) {
+            float old_s = igs_e5m3_decode(s_blk.e5m3_scale[idx + ch]);
+            w[ch] = alive ? (float(q_slot.q[idx + ch]) * old_s) : 0.0f;
+        }
+        if (active) {
+            float gr = shg.g[idx + 0u];
+            float gg = shg.g[idx + 1u];
+            float gb = shg.g[idx + 2u];
+            float v_new = b2 * mom.v[b] + m2_weight * (gr * gr + gg * gg + gb * gb);
+            mom.v[b] = v_new;
+            float inv_denom = 1.0f / (sqrt(max(0.0f, v_new)) * inv_bc2 + eps);
+            float gs[3] = {gr, gg, gb};
+            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                float m_new = b1 * mom.m[idx + ch] + one_m_b1 * gs[ch];
+                mom.m[idx + ch] = m_new;
+                w[ch] -= params.sh_step * m_new * inv_denom;
+            }
+        }
+        for (uint32_t ch = 0u; ch < 3u; ++ch) {
+            uint32_t c = idx + ch;
+            float max_w = simd_max(fabs(w[ch]));
+            uint8_t new_code = igs_e5m3_encode_ceil(max_w);
+            float new_s = igs_e5m3_decode(new_code);
+            if (lane == 0u) s_blk.e5m3_scale[c] = new_code;
+            if (alive) {
+                float u01 = igs_pcg32_uniform01(params.adam_step, gid, c);
+                q_slot.q[c] = (new_s > 0.0f) ? igs_quantize_int8_sr(w[ch], 1.0f / new_s, u01) : int8_t(0);
+            } else if (in_range) {
+                q_slot.q[c] = int8_t(0);
+            }
+        }
+    }
+
+    if (lane == 0u) sh_scales[block_id] = s_blk;
+    if (in_range) {
+        sh_quant[gid] = q_slot;
+        sh_adam_moments[gid] = mom;
+    }
+}

@@ -170,8 +170,8 @@ def write_scene(pred, scene, budget, detail_frames=None):
         world = (xyz - translation[i]) @ rot[i]
         cloud.append(np.column_stack((world, rgb[i, y, x])))
     cloud = np.vstack(cloud)
-    if len(cloud) < 15000:
-        raise ValueError("Need 15,000 seeds to skip sparse-scene Sobel initialization")
+    if len(cloud) == 0:
+        raise ValueError("No valid depth samples generated")
     (sparse / "cameras.txt").write_text("".join(cameras))
     (sparse / "images.txt").write_text("".join(poses))
     # No feature tracks are inferred. This is the engine's text input subset.
@@ -187,19 +187,21 @@ def peak_mib(who):
 
 
 def train(cli, out, steps, seeds, detail=False):
-    # At 80..100 steps the 75% densification window closes before step 80.
-    if detail and steps not in (800, 3500):
-        raise ValueError("Use 800 or 3500 steps for higher resolution")
+    # At 80..100 steps the fixed-density schedule keeps the exact seed count.
+    if detail and steps not in (800, 1600):
+        raise ValueError("Use 800 or 1600 steps for higher resolution")
     if not detail and not 80 <= steps <= 100:
         raise ValueError("Use 80 to 100 steps for fixed-density training")
     capacity = ((seeds + 255) // 256) * 256
     if detail:
-        capacity = 500000 if steps == 3500 else 300000
+        capacity = 500000 if steps == 1600 else 300000
     cmd = [str(cli), "--scene", str(out / "scene"), "--output", str(out),
-           "--preset", "quality" if steps == 3500 else "fast", "--backend", "butterfly", "--iterations", str(steps),
+           "--preset", "quality" if steps == 1600 else "fast", "--backend", "butterfly", "--iterations", str(steps),
            "--max-gaussians", str(capacity),
            "--export-ply", str(out / "model.ply"), "--render-holdout", str(out / "preview.png"),
            "--metrics-json", str(out / "metrics.json")]
+    if not detail:
+        cmd.append("--no-sample-bbox-faces")
     with (out / "metal.log").open("w") as log:
         subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=cli.parent)
     metrics = json.loads((out / "metrics.json").read_text())
@@ -223,16 +225,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--steps", type=int)
     mode.add_argument("--detail", action="store_true", help="Train 800 steps with higher-resolution RGB and densification")
-    mode.add_argument("--quality", action="store_true", help="Train 3500 steps with edge-aware loss")
+    mode.add_argument("--quality", action="store_true", help="Train 1600 steps with official Quality schedule")
     parser.add_argument("--cli", type=Path, default=Path(__file__).resolve().parents[1] / "build/instantgs-metal")
     parser.add_argument("--prepared-frames", action="store_true", help="Read numbered PNG frames from a directory")
     parser.add_argument("--scene-only", action="store_true")
     args = parser.parse_args()
     if args.steps is None:
-        args.steps = 3500 if args.quality else (800 if args.detail else 100)
+        args.steps = 1600 if args.quality else (800 if args.detail else 100)
     high_resolution = args.detail or args.quality
-    if not (2 <= args.frames <= 64 and 15000 <= args.points <= 300000 and (high_resolution or 80 <= args.steps <= 100)):
-        parser.error("Use 2..64 frames, 15000..300000 points and 80..100 steps")
+    if not (2 <= args.frames <= 64 and 1000 <= args.points <= 300000 and (high_resolution or 80 <= args.steps <= 100)):
+        parser.error("Use 2..64 frames, 1000..300000 points and 80..100 steps")
     if not 224 <= args.resolution <= 1024 or args.resolution % 14:
         parser.error("Use a multiple of 14 from 224 to 1024")
     if args.device == "mps" and args.frames * args.resolution**2 > 12 * 504**2:

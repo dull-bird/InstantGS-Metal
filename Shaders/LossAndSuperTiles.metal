@@ -712,3 +712,177 @@ kernel void kUpdateSuperTileEMAForView(
         super_tile_seeded[view_params.frame_idx] = 1u;
     }
 }
+
+// -----------------------------------------------------------------------------
+// Official InstantGS 3x3 Fused L1 + D-SSIM + L2 Loss (Ported from loss.cu)
+// 20x20 SRAM halo = 1.6 KB/plane (total ~7.1 KB << 16 KB -> high occupancy).
+// Zero-padded borders, exact 3-tap weights {0.307801329123, 0.384397341753, 0.307801329123},
+// per-view normalization 1/(3*W*H), matches loss.cu gradient signs and scaling identically.
+// -----------------------------------------------------------------------------
+kernel void kOfficialFusedLoss3x3(
+    device const float*          rendered_rgb   [[buffer(0)]], // [H * W * 3]
+    device const float*          target_rgb     [[buffer(1)]], // [H * W * 3]
+    constant IGSCameraParams&    cam            [[buffer(2)]],
+    constant IGSTrainStepParams& params         [[buffer(3)]],
+    device float*                out_dL_dpixel  [[buffer(4)]], // [H * W * 3]
+    device atomic_float*         out_total_loss [[buffer(5)]], // optional [1]
+    uint2                        tg_pos         [[threadgroup_position_in_grid]],
+    uint2                        local_xy       [[thread_position_in_threadgroup]],
+    uint32_t                     tid            [[thread_index_in_threadgroup]],
+    uint32_t                     sg_id          [[simdgroup_index_in_threadgroup]],
+    uint32_t                     lane           [[thread_index_in_simdgroup]])
+{
+    if (tg_pos.x >= cam.tiles_x || tg_pos.y >= cam.tiles_y) return;
+
+    const int32_t base_x = int32_t(tg_pos.x * IGS_TILE_SIZE);
+    const int32_t base_y = int32_t(tg_pos.y * IGS_TILE_SIZE);
+    const int32_t px_i   = base_x + int32_t(local_xy.x);
+    const int32_t py_i   = base_y + int32_t(local_xy.y);
+    const bool inside    = (px_i < int32_t(cam.width) && py_i < int32_t(cam.height));
+
+    const float inv_n   = 1.0f / float(3u * cam.width * cam.height);
+    const float w_l1    = params.loss_l1_weight;
+    const float w_dssim = params.loss_dssim_weight;
+    const float w_l2    = params.loss_l2_weight;
+
+    constexpr float kEdge      = 0.307801329123f;
+    constexpr float kMid       = 0.384397341753f;
+    constexpr float kRatio     = kMid / kEdge;
+    constexpr float kEdgeSq    = kEdge * kEdge;
+    constexpr float kC1        = 0.0001f;
+    constexpr float kC2        = 0.0009f;
+    constexpr float kScaledC2  = kC2 / kEdgeSq;
+
+    // 20x20 input apron [-2 .. +17], 18x18 derivatives [-1 .. +16] -> 7,120 B total SRAM
+    threadgroup float tg_x[20 * 20];
+    threadgroup float tg_y[20 * 20];
+    threadgroup float tg_d0[18 * 18];
+    threadgroup float tg_d1[18 * 18];
+    threadgroup float tg_d2[18 * 18];
+    threadgroup float tg_sg_loss[8];
+
+    float3 grad_accum = float3(0.0f);
+    float  pixel_loss = 0.0f;
+
+    for (uint32_t ch = 0u; ch < 3u; ++ch) {
+        // Load zero-padded 20x20 halo [-2 .. +17]
+        for (uint32_t idx = tid; idx < 400u; idx += 256u) {
+            int32_t hx = int32_t(idx % 20u) - 2;
+            int32_t hy = int32_t(idx / 20u) - 2;
+            int32_t gx = base_x + hx;
+            int32_t gy = base_y + hy;
+            if (gx >= 0 && gx < int32_t(cam.width) && gy >= 0 && gy < int32_t(cam.height)) {
+                uint32_t off = (uint32_t(gy) * cam.width + uint32_t(gx)) * 3u + ch;
+                tg_x[idx] = rendered_rgb[off];
+                tg_y[idx] = target_rgb[off];
+            } else {
+                tg_x[idx] = 0.0f;
+                tg_y[idx] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Compute 3x3 moments & SSIM derivatives over 18x18 window [-1 .. +16]
+        for (uint32_t idx = tid; idx < 324u; idx += 256u) {
+            int32_t lx = int32_t(idx % 18u); // maps to hx = lx - 1, halo col = lx + 1
+            int32_t ly = int32_t(idx / 18u);
+            int32_t gx = base_x + lx - 1;
+            int32_t gy = base_y + ly - 1;
+            bool q_in = (gx >= 0 && gx < int32_t(cam.width) && gy >= 0 && gy < int32_t(cam.height));
+
+            float sx = 0.0f, sy = 0.0f, sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+            for (int32_t dy = 0; dy < 3; ++dy) {
+                float wy = (dy == 1) ? kRatio : 1.0f;
+                uint32_t row = uint32_t(ly + dy) * 20u + uint32_t(lx);
+                float x0 = tg_x[row + 0u], x1 = tg_x[row + 1u], x2 = tg_x[row + 2u];
+                float y0 = tg_y[row + 0u], y1 = tg_y[row + 1u], y2 = tg_y[row + 2u];
+                float rx = x0 + x2 + kRatio * x1;
+                float ry = y0 + y2 + kRatio * y1;
+                float rxx = x0 * x0 + x2 * x2 + kRatio * x1 * x1;
+                float ryy = y0 * y0 + y2 * y2 + kRatio * y1 * y1;
+                float rxy = x0 * y0 + x2 * y2 + kRatio * x1 * y1;
+                sx  += wy * rx;
+                sy  += wy * ry;
+                sxx += wy * rxx;
+                syy += wy * ryy;
+                sxy += wy * rxy;
+            }
+
+            if (q_in) {
+                float mu1 = kEdgeSq * sx;
+                float mu2 = kEdgeSq * sy;
+                float s11 = sxx - mu1 * sx;
+                float s22 = syy - mu2 * sy;
+                float s12 = sxy - mu1 * sy;
+                float C = 2.0f * mu1 * mu2 + kC1;
+                float D = 2.0f * s12 + kScaledC2;
+                float A = mu1 * mu1 + mu2 * mu2 + kC1;
+                float B = s11 + s22 + kScaledC2;
+                float inv_ab = 1.0f / (A * B);
+                float cd_inv_ab2 = C * D * inv_ab * inv_ab;
+
+                tg_d0[idx] = mu2 * fma(kEdgeSq, D, -C) * inv_ab - mu1 * cd_inv_ab2 * fma(kEdgeSq, B, -A);
+                tg_d1[idx] = -cd_inv_ab2 * A;
+                tg_d2[idx] = C * inv_ab;
+
+                if (lx >= 1 && lx <= 16 && ly >= 1 && ly <= 16) {
+                    float ssim_q = (C * D) * inv_ab;
+                    pixel_loss += inv_n * w_dssim * (1.0f - ssim_q);
+                }
+            } else {
+                tg_d0[idx] = 0.0f;
+                tg_d1[idx] = 0.0f;
+                tg_d2[idx] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float g_ch = 0.0f;
+        if (inside) {
+            float vx = tg_x[(local_xy.y + 2u) * 20u + (local_xy.x + 2u)];
+            float vy = tg_y[(local_xy.y + 2u) * 20u + (local_xy.x + 2u)];
+            float diff = vx - vy;
+            pixel_loss += inv_n * (w_l1 * fabs(diff) + w_l2 * diff * diff);
+
+            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+            for (int32_t dy = 0; dy < 3; ++dy) {
+                float wy = (dy == 1) ? kRatio : 1.0f;
+                uint32_t row = uint32_t(local_xy.y + uint32_t(dy)) * 18u + local_xy.x;
+                float s0 = tg_d0[row + 0u] + tg_d0[row + 2u] + kRatio * tg_d0[row + 1u];
+                float s1 = tg_d1[row + 0u] + tg_d1[row + 2u] + kRatio * tg_d1[row + 1u];
+                float s2 = tg_d2[row + 0u] + tg_d2[row + 2u] + kRatio * tg_d2[row + 1u];
+                f0 += wy * s0;
+                f1 += wy * s1;
+                f2 += wy * s2;
+            }
+
+            float g_ssim = (-2.0f * w_dssim * inv_n) * (f0 + vx * f1 + vy * f2);
+            float g_l1   = (w_l1 != 0.0f) ? (w_l1 * inv_n * (float(diff > 0.0f) - float(diff < 0.0f))) : 0.0f;
+            float g_l2   = (2.0f * w_l2 * inv_n) * diff;
+            g_ch = g_ssim + g_l1 + g_l2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (ch == 0u) grad_accum.x = g_ch;
+        else if (ch == 1u) grad_accum.y = g_ch;
+        else grad_accum.z = g_ch;
+    }
+
+    if (inside) {
+        uint32_t pidx = uint32_t(py_i) * cam.width + uint32_t(px_i);
+        out_dL_dpixel[pidx * 3u + 0u] = grad_accum.x;
+        out_dL_dpixel[pidx * 3u + 1u] = grad_accum.y;
+        out_dL_dpixel[pidx * 3u + 2u] = grad_accum.z;
+    }
+
+    if (out_total_loss != nullptr) {
+        float sg_sum = simd_sum(pixel_loss);
+        if (lane == 0u) tg_sg_loss[sg_id] = sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tile_loss = 0.0f;
+            for (uint32_t s = 0u; s < 8u; ++s) tile_loss += tg_sg_loss[s];
+            atomic_fetch_add_explicit(out_total_loss, tile_loss, memory_order_relaxed);
+        }
+    }
+}

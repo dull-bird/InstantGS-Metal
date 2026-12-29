@@ -77,13 +77,13 @@ kernel void kRasterizeForward16x16(
                 float dx = pix_f.x - s.mean_x;
                 float dy = pix_f.y - s.mean_y;
                 float power = -0.5f * (s.conic_a * dx * dx + 2.0f * s.conic_b * dx * dy + s.conic_c * dy * dy);
-                if (power > 0.0f || power < -5.55f) continue;
+                if (power > 0.0f || power < IGS_MIN_POWER_CUTOFF) continue;
 
-                float alpha = min(IGS_MAX_ALPHA, s.opacity * exp2(max(power, -12.0f) * 1.4426950408889634f));
+                float alpha = min(IGS_MAX_ALPHA, s.opacity * exp2(max(power, -12.0f) * IGS_LOG2_E));
                 if (alpha < IGS_MIN_ALPHA) continue;
 
                 float next_T = T * (1.0f - alpha);
-                if (next_T < 1e-4f) {
+                if (next_T < IGS_STOP_TRANSMITTANCE) {
                     done = true;
                     break;
                 }

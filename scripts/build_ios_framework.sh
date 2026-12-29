@@ -21,6 +21,7 @@ SHADERS=(
     LossAndSuperTiles
     RasterBackward
     OptimizerAndDensity
+    StructureTensor
 )
 
 AIR_FILES=()

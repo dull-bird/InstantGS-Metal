@@ -2,15 +2,15 @@
 
 [简体中文](README_CN.md) · [M6 measurements](benchmarks/m6.csv) · [Apache 2.0](LICENSE)
 
-Turn a video or overlapping photos into a 3D Gaussian scene on Apple Silicon. Orbit around the result, compare models and export PLY or SPLAT. The training engine is an independent C++20 and Metal implementation inspired by [InstantGS](https://arxiv.org/abs/2612.29510).
+Turn a video or overlapping photos into a 3D Gaussian scene on Apple Silicon. Orbit around the result, compare models and export PLY or SPLAT. The native C++20 and Metal 3.1 engine faithfully ports the core training algorithms of official [InstantGS](https://github.com/jonggul2/InstantGS) (Apache-2.0, [paper](https://arxiv.org/abs/2612.29510)).
 
 **[Download for Mac · Apple Silicon](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/InstantGS-Metal-3.8.0-beta.1-arm64.zip)** · [Beta notes and checksums](https://github.com/dull-bird/InstantGS-Metal/releases/tag/v3.8.0-beta.1)
 
-macOS 14 or later. This beta is ad hoc signed and has no Apple notarization. Gatekeeper may block it. A source build is available below.
+macOS 14 or later. This beta is ad hoc signed and has no Apple notarization. Gatekeeper may block it, and `v3.8.0-beta.1` predates the faithful InstantGS port on `main`. Build from source below to run the latest engine.
 
 ## Real scenes from photographs
 
-InstantGS-Metal trained and rendered these scenes on an Apple M6. All three loops show the **final models after 3,500 steps**. Courtyard and Kicker follow smooth camera paths. Terrace cycles through four training views because interpolated views showed ghosting. Click a preview to enlarge it.
+InstantGS-Metal trained and rendered these previews on an Apple M6 using the **pre-port `v3.8.0-beta.1` (`981b514`) engine** (3,500 steps). See the [faithful-port ETH3D evaluation below](#faithful-instantgs-port-eth3d-results-apple-m6) for measured improvements on `main`. Courtyard and Kicker follow smooth camera paths. Terrace cycles through four training views because the earlier build showed ghosting on interpolated views. Click a preview to enlarge it.
 
 | Courtyard | Kicker | Terrace |
 | :---: | :---: | :---: |
@@ -51,7 +51,7 @@ Unzip the download and move InstantGSViewer to Applications. Choose **Try Lighth
 | Reconstructed scene | Drop the scene folder or use **Open → Import GLUEMAP Result…** for two separate folders. |
 | Gaussian PLY | Drop the model, use **Open PLY…** or choose the app in Finder’s Open With menu. |
 
-1. **Choose quality.** Quick trains for 100 steps, Detail for 800 and Quality for 3,500. Photo and video reconstruction require [uv](https://docs.astral.sh/uv/). First use downloads Python packages, DA3 code and the [137 MB DA3-Small weights](https://huggingface.co/depth-anything/DA3-SMALL). The app processes images locally. Only the command-line video decoder needs FFmpeg.
+1. **Choose quality.** Quick runs 100 fixed-density steps (`--no-sample-bbox-faces`), Detail runs 800, Default CLI runs 1,000, and Quality runs 1,600 (official InstantGS schedule). Photo and video reconstruction require [uv](https://docs.astral.sh/uv/). First use downloads Python packages, DA3 code and the [137 MB DA3-Small weights](https://huggingface.co/depth-anything/DA3-SMALL). The app processes images locally. Only the command-line video decoder needs FFmpeg.
 2. **Inspect the result.** The model opens from the first camera pose. Drag to orbit, right-drag to pan and scroll to zoom. Choose **Show in Finder** for the model, preview and timings in `Movies/InstantGS`.
 3. **Already have camera poses?** Use **Open Scene…** for a scene with `images/` and `sparse/0/`, then choose **Train**. For separate model and photo directories choose **Open → Import GLUEMAP Result…**. [ETH Zürich’s GLUEMAP](https://github.com/colmap/gluemap) requires CUDA for reconstruction. The Mac app imports its output.
 
@@ -59,21 +59,21 @@ Unzip the download and move InstantGSViewer to Applications. Choose **Try Lighth
 
 **GPU timing.** In a separate profile of the same Truck frames, 100 steps took 0.674 s with a median of 0.669 s in Metal command buffers. Video reconstruction also spends time on DA3 inference (1.604 s) and Python imports (0.620 s). [Timing method and limitations](docs/Reconstruction.md)
 
-## Apple Silicon & Metal porting summary
+## Faithful InstantGS port summary
 
-The training pipeline implements ideas from the published papers independently. The second table covers native tools, apps and tests.
+Core training algorithms on `main` are faithfully ported from official [InstantGS](https://github.com/jonggul2/InstantGS) (Apache-2.0, see [NOTICE](NOTICE)). The table below explicitly separates 1:1 ported algorithms from Metal-specific adaptations.
 
-### Training pipeline on Apple M6
+### Training pipeline (official InstantGS → Metal 3.1)
 
-| Algorithm / module | Apple Silicon & Metal adaptation | Source |
-| --- | --- | --- |
-| Gaussian storage & initialization | Share a bounded Metal buffer between CPU and GPU. Initialize scales from three nearest neighbors in Morton-sorted data. Keep DC in FP32 and quantize higher SH coefficients to INT8 in blocks of 32. | [CommonTypes.h](Shaders/CommonTypes.h), [InstantGSEngine.mm](Core/InstantGSEngine.mm), [ColmapIO.mm](Core/ColmapIO.mm) |
-| Projection & binning | Project calibrated pinhole cameras with EWA blur (`eps2d = 0.3`). Cull inactive tiles and pack tile and depth into 24 or 32 bits. | [Projection.metal](Shaders/Projection.metal) |
-| Radix sort | Use `simd_ballot` and prefix sums to sort eight pairs per thread. The GPU dispatches three or four passes depending on key width. | [RadixSort.metal](Shaders/RadixSort.metal), [InstantGSEngine.mm](Core/InstantGSEngine.mm) |
-| Forward rasterization | Composite 16×16 tiles front to back. Cache 64 splats per batch and stop when the remaining transmittance drops below 0.0001. | [RasterForward.metal](Shaders/RasterForward.metal) |
-| Loss & active tiles | Fuse L1, separable D-SSIM and optional edge loss. Track errors for each camera to select 32×32 regions for later steps. | [LossAndSuperTiles.metal](Shaders/LossAndSuperTiles.metal) |
-| Backward kernels | Switch between butterfly reductions (`simd_shuffle_xor`), 8×8 SIMD matrix operations and a per-pixel atomic reference. | [RasterBackward.metal](Shaders/RasterBackward.metal) |
-| Optimization & density | Compact visible Gaussians for sparse Adam. Reuse slots after Fisher pruning, then split or clone selected splats. Batch up to 20 steps per command buffer. | [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal), [InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+| Algorithm / module | Faithful InstantGS behavior | Metal 3.1 adaptation | Source |
+| --- | --- | --- | --- |
+| Initialization & storage | Keep all finite SfM points (`opacity = 0.2`), add 6-face bbox grid (`6×16×16 = 1,536`, `opacity = 0.05`, `dc = 0`), exact 3-NN `log(sqrt(max(mean_d2, 1e-7)))` scales, 63-bit Morton order, 4-level image pyramid (`1/8x, 1/4x, 1/2x, 1x`). | Bounded shared UMA pool; FP32 DC + 32-Gaussian Block-INT8 AC SH (FP8 E5M3 ceiling scale + PCG32 SR). | [CommonTypes.h](Shaders/CommonTypes.h), [ColmapIO.mm](Core/ColmapIO.mm), [OfficialDensity.hpp](Core/OfficialDensity.hpp) |
+| Projection & tile walk | EWA blur `0.1`, near plane `0.2`, AA Mip opacity compensation (`opa * sqrt(det_raw / det)`), tight ellipse-slice tile walk scaled by `compact_box_mult` (Default `1.0`, Quality `0.7`). | Adaptive 24-bit (3-pass) or 32-bit (4-pass) GPU-indirect RadixSort. | [Projection.metal](Shaders/Projection.metal), [RadixSort.metal](Shaders/RadixSort.metal) |
+| Forward rasterization | Front-to-back 16×16 tile blending, `alpha` in `[1/256, 255/256]`, power cutoff `-ln(256)`, stop transmittance `1/8192`. | 64-splat threadgroup batches. | [RasterForward.metal](Shaders/RasterForward.metal) |
+| Loss | Official fused 3×3 L1 + D-SSIM + L2 (`inv_n = 1/(3·W·H)`, zero-padded borders; Default `0.2 / 6.0`, Quality `0.65 / 15.0`). | 20×20 threadgroup SRAM halo (~7.1 KB); legacy 11×11 edge-aware loss kept as `--loss-mode edge_aware`. | [LossAndSuperTiles.metal](Shaders/LossAndSuperTiles.metal) |
+| Backward & frequency stats | AbsGS positional gradients, SH-to-position gradient, AA Mip opacity chain rule, `maxT_hit` tracking, multiscale structure tensor (`kScales = {1.0, 1.5, 2.25, 3.375}`), 3×3×3 anisotropic spatial probes. | Selectable `butterfly` (default), `matrix` (8×8 simdgroup MMA), or `atomic` reference; FP16 structure tensor maps computed only for used `(frame, level)` pairs. | [RasterBackward.metal](Shaders/RasterBackward.metal), [StructureTensor.metal](Shaders/StructureTensor.metal), [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal) |
+| Multi-view batching & optimizer | Sequential per-view accumulation (`batch_sizes = [4, 2]` Default, `[8, 2]` Quality), Sparse Adam with global-step bias correction, scale regularization, opacity entropy penalty, per-band RGB Adam for SH AC (`v[band]` shared), FP32 tail EMA residuals. | FP32 Adam moments (no CUDA FP8/FP16 range scaling required); tail EMA rebased every 200 steps in FP32. | [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal), [InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+| Density events & compaction | Long-axis consistency split, structure-tensor anisotropic `sqrt(12)` split filtered by 27-cell `probeKeepBits`, `OptimizerPruneKey` quantile prune, opacity ceiling `0.8`, opacity decay `0.9`, 63-bit Morton compaction. | Compaction and Block-INT8 SH re-quantization run on host over unified memory (zero PCIe copy); per-splat children capped at 64. | [OfficialDensity.hpp](Core/OfficialDensity.hpp) |
 
 ### Apple-platform additions
 
@@ -103,7 +103,29 @@ To compare training stages, add `--compare-split --split-snapshot-step 50 --rend
 
 On Linux, `make test` builds only the host C++20 math and parity tests. Metal training and the viewer require Apple hardware.
 
-## Apple M6 results with supplied camera poses
+## Faithful InstantGS port ETH3D results (Apple M6)
+
+Controlled comparison between the previous implementation (`981b514`, Sobel fixed-depth seeding, single-view stepping, Fisher pruning) and the faithful InstantGS port on `main` (`--eval`, every 8th sorted image held out, `max_gaussians = 500,000`, `butterfly` backend).
+
+| Scene | Mode | Render | Iters (view passes) | Train s | ms/view | ST s | Final splats | PSNR (dB) ↑ | SSIM ↑ | ΔPSNR | ΔSSIM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| terrace | Base Default | 1600×1066 | 1,500 (1,500) | 31.33 | 20.89 | — | 167,315 | 14.929 | 0.5722 | — | — |
+| terrace | **New Default** | 1600×1066 | 1,000 (3,598) | 52.37 | 14.55 | 0.132 | 379,147 | **24.509** | **0.8585** | **+9.58** | **+0.2863** |
+| terrace | Base Quality | 2048×1364 | 3,500 (3,500) | 138.56 | 39.59 | — | 316,344 | 15.467 | 0.6199 | — | — |
+| terrace | **New Quality** | 1600×1066 | 1,600 (8,594) | 158.30 | 18.42 | 0.270 | 498,893 | **24.901** | **0.8634** | **+9.43** | **+0.2435** |
+| kicker | Base Default | 1600×1066 | 1,500 (1,500) | 25.22 | 16.81 | — | 145,335 | 17.654 | 0.6995 | — | — |
+| kicker | **New Default** | 1600×1066 | 1,000 (3,598) | 46.57 | 12.94 | 0.169 | 275,238 | **23.475** | **0.8286** | **+5.82** | **+0.1291** |
+| kicker | Base Quality | 2048×1364 | 3,500 (3,500) | 136.28 | 38.94 | — | 289,715 | 18.845 | 0.7459 | — | — |
+| kicker | **New Quality** | 1600×1066 | 1,600 (8,594) | 180.43 | 20.99 | 0.311 | 498,557 | **24.310** | **0.8322** | **+5.46** | **+0.0863** |
+| courtyard | Base Default | 1600×1066 | 1,500 (1,500) | 26.63 | 17.75 | — | 293,519 | 18.209 | 0.6465 | — | — |
+| courtyard | **New Default** | 1600×1066 | 1,000 (3,598) | 53.66 | 14.91 | 0.203 | 465,372 | **23.304** | **0.8378** | **+5.10** | **+0.1913** |
+| courtyard | Base Quality | 2048×1365 | 3,500 (3,500) | 141.12 | 40.32 | — | 500,000 | 19.687 | 0.7224 | — | — |
+| courtyard | **New Quality** | 1600×1066 | 1,600 (8,594) | 141.38 | 16.45 | 0.343 | 498,896 | **22.648** | **0.8256** | **+2.96** | **+0.1033** |
+
+- **Floater sensitivity** (interpolated midpoint `t = 0.5`, pixel fraction changing `> 60` RGB sum between `z_near = 0.2` and `1.5`, Quality models): **Terrace `19.43% → 0.01%`**, Kicker `6.92% → 5.91%` (the Kicker holdout view still shows translucent haze over the extreme-angle foosball table), Courtyard `0.00% → 0.00%` (foreground blob removed on held-out view).
+- **Notes on fairness & limits**: Default runs match resolution (`1600×1066`). Baseline Quality ran at `2048×1364`/`1365`, whereas New Quality ran at `1600×1066` and hit the `500,000` test cap on all three scenes (the official Quality preset defaults to `1,000,000`; on Courtyard, New Default at 465K splats scored higher than cap-limited New Quality). Wall-clock time rose on Default/Quality because each multi-view step processes 2–8 views sequentially; per-view-pass time fell from `16.8–40.3 ms` to `12.9–21.0 ms`. Structure tensor precompute (`ST s`) took `0.132–0.343 s`.
+
+## Historical v3.7 results (pre-port, supplied camera poses)
 
 Each row below is the arithmetic mean of 12 equally weighted scene and preset combinations. Percentage changes use the ratio of means. [Full results](benchmarks/m6.csv) include all three versions. Fields missing from the earlier records are blank.
 

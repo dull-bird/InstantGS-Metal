@@ -24,7 +24,7 @@ enum ImportQuality: String, CaseIterable {
         switch self {
         case .quick: return "100 steps · A quick preview with softer detail."
         case .detail: return "800 steps · Larger frames with adaptive refinement."
-        case .quality: return "3,500 steps · Edge-aware refinement. Takes the longest."
+        case .quality: return "1,600 steps · Official Quality schedule (8-view batches, 4-level pyramid)."
         }
     }
 }

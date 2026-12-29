@@ -2,15 +2,15 @@
 
 [English](README.md) · [M6 实测数据](benchmarks/m6.csv) · [Apache 2.0](LICENSE)
 
-用视频或一组有重叠视角的照片在 Mac 上重建三维高斯场景。可以旋转查看、对比模型，导出 PLY 或 SPLAT。训练引擎参考 [InstantGS 论文](https://arxiv.org/abs/2612.29510)，使用 C++20 和 Metal 独立实现。
+用视频或一组有重叠视角的照片在 Mac 上重建三维高斯场景。可以旋转查看、对比模型，导出 PLY 或 SPLAT。原生 C++20 与 Metal 3.1 引擎已忠实移植官方 [InstantGS](https://github.com/jonggul2/InstantGS)（Apache-2.0，[论文](https://arxiv.org/abs/2612.29510)）核心训练算法。
 
 **[下载 Mac 版 · Apple Silicon](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/InstantGS-Metal-3.8.0-beta.1-arm64.zip)** · [测试版说明与校验值](https://github.com/dull-bird/InstantGS-Metal/releases/tag/v3.8.0-beta.1)
 
-需要 macOS 14 或更高版本。测试版仅有本地临时签名，未经 Apple 公证，系统可能阻止打开。下方也提供源码构建方法。
+需要 macOS 14 或更高版本。测试版仅有本地临时签名，未经 Apple 公证，系统可能阻止打开；`v3.8.0-beta.1` 早于 `main` 分支的官方算法忠实移植版，如需最新引擎请按下方步骤从源码构建。
 
 ## 实拍场景重建
 
-下方动图由 InstantGS-Metal 在 Apple M6 上训练并渲染。三段都展示 **3,500 步后的最终模型**。庭院和阅览室采用连续运镜。露台在插值视角下有明显重影，因此轮播四个实拍机位的渲染结果。点击动图可放大查看。
+下方动图由**移植前的 `v3.8.0-beta.1`（`981b514`）引擎**在 Apple M6 上训练并渲染（3,500 步）。`main` 分支忠实移植后的 ETH3D 实测对比见[下方表格](#忠实移植版-eth3d-实测apple-m6)。庭院和阅览室采用连续运镜。露台在旧版插值视角下有明显重影，因此轮播四个实拍机位的渲染结果。点击动图可放大查看。
 
 | Courtyard · 庭院 | Kicker · 阅览室 | Terrace · 露台 |
 | :---: | :---: | :---: |
@@ -51,7 +51,7 @@
 | 已重建场景 | 拖入场景目录，或用 **Open → Import GLUEMAP Result…** 分别指定模型与照片目录。 |
 | 高斯 PLY | 拖入模型、点 **Open PLY…**，或从 Finder「打开方式」选择本应用。 |
 
-1. **选择画质**。Quick 训练 100 步，Detail 训练 800 步，Quality 训练 3,500 步。照片和视频重建需要 [uv](https://docs.astral.sh/uv/)，首次运行会下载 Python 依赖、DA3 源码和 [137 MB 的 DA3-Small 权重](https://huggingface.co/depth-anything/DA3-SMALL)。素材在本地处理，只有命令行视频解码需要 FFmpeg。
+1. **选择画质**。Quick 训练 100 步固定点数预览（`--no-sample-bbox-faces`），Detail 训练 800 步，命令行 Default 为 1,000 步，Quality 为 1,600 步（官方 InstantGS 调度）。照片和视频重建需要 [uv](https://docs.astral.sh/uv/)，首次运行会下载 Python 依赖、DA3 源码和 [137 MB 的 DA3-Small 权重](https://huggingface.co/depth-anything/DA3-SMALL)。素材在本地处理，只有命令行视频解码需要 FFmpeg。
 2. **查看结果**。训练结束后从第一帧的相机位置打开模型。拖动旋转，右键拖动平移，滚轮缩放。点 **Show in Finder** 在 `Movies/InstantGS` 查看模型、预览图与耗时记录。
 3. **已有重建结果**。用 **Open Scene…** 选择含 `images/` 和 `sparse/0/` 的目录，再点 **Train**。若 [ETH Zürich GLUEMAP](https://github.com/colmap/gluemap) 的模型和照片分开存放，选择 **Open → Import GLUEMAP Result…**，先选模型目录，再选照片目录。GLUEMAP 官方推理依赖 CUDA，Mac 端仅导入结果。
 
@@ -59,21 +59,21 @@
 
 **GPU 计时**。对同一组 Truck 视频帧单独复测，100 步训练耗时中位数为 0.674 秒，其中 Metal 命令缓冲区的 GPU 时间合计中位数为 0.669 秒。视频流程还包含 DA3 前向推理（1.604 秒）和 Python 依赖导入（0.620 秒）等工作。[计时方法及边界](docs/Reconstruction.md)
 
-## Apple Silicon 与 Metal 移植对照
+## 忠实移植官方 InstantGS 对照
 
-训练管线根据公开论文独立实现。第二张表列出为 Apple 平台新增的工具、应用和测试。
+`main` 分支的核心训练算法已按官方 [InstantGS](https://github.com/jonggul2/InstantGS)（Apache-2.0，见 [NOTICE](NOTICE)）忠实移植。下表区分 1:1 移植的官方行为与面向 Apple Silicon Metal 的平台适配。
 
-### Apple M6 上的训练管线
+### 训练管线（官方 InstantGS → Metal 3.1）
 
-| 算法 / 模块 | 针对 Apple Silicon 与 Metal 的实际改造 | 源码 |
-| --- | --- | --- |
-| 高斯存储与初始化 | CPU 与 GPU 共用有容量上限的 Metal 缓冲区。对点做 Morton 排序，按三个近邻估计初始尺度。球谐零阶系数保留 FP32，高阶系数每 32 个高斯一组量化为 INT8。 | [CommonTypes.h](Shaders/CommonTypes.h)、[InstantGSEngine.mm](Core/InstantGSEngine.mm)、[ColmapIO.mm](Core/ColmapIO.mm) |
-| 投影与分块 | 使用标定内参和 EWA 投影（`eps2d = 0.3`），剔除非活跃块，将块编号和深度打包为 24 或 32 位排序键。 | [Projection.metal](Shaders/Projection.metal) |
-| 基数排序 | 通过 `simd_ballot` 和前缀和让每个线程处理 8 对键值。GPU 按键宽间接调度 3 趟或 4 趟排序。 | [RadixSort.metal](Shaders/RadixSort.metal)、[InstantGSEngine.mm](Core/InstantGSEngine.mm) |
-| 前向光栅化 | 在 16×16 像素块内从前向后合成，每批缓存 64 个高斯，剩余透射率低于 0.0001 时提前结束。 | [RasterForward.metal](Shaders/RasterForward.metal) |
-| 损失与活跃分块 | 融合 L1、可分离 D-SSIM 和可选的边缘损失。按视角累计误差，选择后续步骤要处理的 32×32 区域。 | [LossAndSuperTiles.metal](Shaders/LossAndSuperTiles.metal) |
-| 反向内核 | 提供蝶形归约（`simd_shuffle_xor`）、8×8 SIMD 矩阵运算和逐像素原子累加三种实现，可切换对比。 | [RasterBackward.metal](Shaders/RasterBackward.metal) |
-| 优化与密度控制 | 压缩可见高斯列表，执行稀疏 Adam。回收 Fisher 剪枝释放的槽位，再分裂或克隆选中的高斯。每个命令缓冲区最多批处理 20 步。 | [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal)、[InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+| 算法 / 模块 | 忠实移植的官方行为 | Metal 3.1 适配 | 源码 |
+| --- | --- | --- | --- |
+| 初始化与存储 | 保留全部有限 SfM 点（`opacity = 0.2`），追加包围盒 6 面网格（`6×16×16 = 1,536`，`opacity = 0.05`，`dc = 0`），精确 3-NN `log(sqrt(max(mean_d2, 1e-7)))` 尺度，63 位 Morton 排序，4 级图像金字塔（`1/8x, 1/4x, 1/2x, 1x`）。 | 有上限共享 UMA 缓冲池；DC 保留 FP32，高阶 AC SH 按 32 个高斯一组量化为 INT8（FP8 E5M3 上界缩放 + PCG32 随机舍入）。 | [CommonTypes.h](Shaders/CommonTypes.h)、[ColmapIO.mm](Core/ColmapIO.mm)、[OfficialDensity.hpp](Core/OfficialDensity.hpp) |
+| 投影与分块遍历 | EWA 模糊 `0.1`，近裁面 `0.2`，AA Mip 不透明度补偿（`opa * sqrt(det_raw / det)`），按 `compact_box_mult` 缩放的紧密椭圆切片遍历（Default `1.0`、Quality `0.7`）。 | 自适应 24 位（3 趟）或 32 位（4 趟）GPU 间接调度 RadixSort。 | [Projection.metal](Shaders/Projection.metal)、[RadixSort.metal](Shaders/RadixSort.metal) |
+| 前向光栅化 | 16×16 块内从前向后合成，`alpha ∈ [1/256, 255/256]`，指数截断 `-ln(256)`，透射率终止 `1/8192`。 | 每批 64 个高斯线程组缓存。 | [RasterForward.metal](Shaders/RasterForward.metal) |
+| 损失函数 | 官方融合 3×3 L1 + D-SSIM + L2（`inv_n = 1/(3·W·H)`，零填充边界；Default `0.2 / 6.0`、Quality `0.65 / 15.0`）。 | 20×20 线程组 SRAM Halo（约 7.1 KB）；旧版 11×11 边缘感知损失保留为 `--loss-mode edge_aware`。 | [LossAndSuperTiles.metal](Shaders/LossAndSuperTiles.metal) |
+| 反向与频率统计 | AbsGS 位置梯度、SH 对位置反向梯度、AA Mip 不透明度链式法则、`maxT_hit` 记录、多尺度结构张量（`kScales = {1.0, 1.5, 2.25, 3.375}`）与 3×3×3 各向异性空间探针。 | 可选 `butterfly`（默认）、`matrix`（8×8 simdgroup MMA）或 `atomic`；FP16 结构张量仅按实际用到的 `(frame, level)` 预计算。 | [RasterBackward.metal](Shaders/RasterBackward.metal)、[StructureTensor.metal](Shaders/StructureTensor.metal)、[OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal) |
+| 多视角批处理与优化器 | 顺序多视角梯度累加（Default `[4, 2]`、Quality `[8, 2]`），全局步数偏置校正稀疏 Adam、尺度正则、不透明度熵正则、SH AC 分带共享 `v[band]` 的 RGB Adam、FP32 尾部 EMA 残差。 | Adam 动量全用 FP32（无需 CUDA FP8/FP16 范围缩放）；尾部 EMA 在 FP32 下每 200 步重基。 | [OptimizerAndDensity.metal](Shaders/OptimizerAndDensity.metal)、[InstantGSEngine.mm](Core/InstantGSEngine.mm) |
+| 密度事件与紧致化 | 长轴一致性分裂、受 27 单元 `probeKeepBits` 过滤的结构张量 `sqrt(12)` 各向异性分裂、`OptimizerPruneKey` 分位剪枝、不透明度上限 `0.8` 与衰减 `0.9`、63 位 Morton 重排紧致化。 | 在统一内存上由宿主端完成紧致化与 Block-INT8 SH 重编码（零 PCIe 拷贝）；单高斯分裂子点数上限 64。 | [OfficialDensity.hpp](Core/OfficialDensity.hpp) |
 
 ### Apple 平台新增功能
 
@@ -103,7 +103,29 @@ open build/InstantGSViewer.app
 
 Linux 上的 `make test` 只运行宿主 C++20 数学与一致性测试。Metal 训练和查看器需要 Apple 硬件。
 
-## Apple M6 已知位姿实测
+## 忠实移植版 ETH3D 实测（Apple M6）
+
+在同一台 Apple M6 上对照移植前基线（`981b514`：Sobel 固定深度补点、单视角步进、Fisher 剪枝）与 `main` 分支忠实移植版（`--eval` 每 8 张留出 1 张，`max_gaussians = 500,000`，`butterfly` 后端）。
+
+| 场景 | 模式 | 渲染尺寸 | 步数（总视角次） | 训练秒 | ms/视角次 | ST 秒 | 最终高斯数 | PSNR（dB）↑ | SSIM ↑ | ΔPSNR | ΔSSIM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| terrace | 基线 Default | 1600×1066 | 1,500 (1,500) | 31.33 | 20.89 | — | 167,315 | 14.929 | 0.5722 | — | — |
+| terrace | **新版 Default** | 1600×1066 | 1,000 (3,598) | 52.37 | 14.55 | 0.132 | 379,147 | **24.509** | **0.8585** | **+9.58** | **+0.2863** |
+| terrace | 基线 Quality | 2048×1364 | 3,500 (3,500) | 138.56 | 39.59 | — | 316,344 | 15.467 | 0.6199 | — | — |
+| terrace | **新版 Quality** | 1600×1066 | 1,600 (8,594) | 158.30 | 18.42 | 0.270 | 498,893 | **24.901** | **0.8634** | **+9.43** | **+0.2435** |
+| kicker | 基线 Default | 1600×1066 | 1,500 (1,500) | 25.22 | 16.81 | — | 145,335 | 17.654 | 0.6995 | — | — |
+| kicker | **新版 Default** | 1600×1066 | 1,000 (3,598) | 46.57 | 12.94 | 0.169 | 275,238 | **23.475** | **0.8286** | **+5.82** | **+0.1291** |
+| kicker | 基线 Quality | 2048×1364 | 3,500 (3,500) | 136.28 | 38.94 | — | 289,715 | 18.845 | 0.7459 | — | — |
+| kicker | **新版 Quality** | 1600×1066 | 1,600 (8,594) | 180.43 | 20.99 | 0.311 | 498,557 | **24.310** | **0.8322** | **+5.46** | **+0.0863** |
+| courtyard | 基线 Default | 1600×1066 | 1,500 (1,500) | 26.63 | 17.75 | — | 293,519 | 18.209 | 0.6465 | — | — |
+| courtyard | **新版 Default** | 1600×1066 | 1,000 (3,598) | 53.66 | 14.91 | 0.203 | 465,372 | **23.304** | **0.8378** | **+5.10** | **+0.1913** |
+| courtyard | 基线 Quality | 2048×1365 | 3,500 (3,500) | 141.12 | 40.32 | — | 500,000 | 19.687 | 0.7224 | — | — |
+| courtyard | **新版 Quality** | 1600×1066 | 1,600 (8,594) | 141.38 | 16.45 | 0.343 | 498,896 | **22.648** | **0.8256** | **+2.96** | **+0.1033** |
+
+- **近景漂浮物敏感度**（插值中点 `t = 0.5`，`z_near = 0.2` 与 `1.5` 间 RGB 差之和 `> 60` 的像素占比，Quality 模型）：**Terrace `19.43% → 0.01%`**，Kicker `6.92% → 5.91%`（Kicker 留出视角右侧极限角度的桌体区域仍有半透明薄雾），Courtyard `0.00% → 0.00%`（留出视角左下前景大片灰雾已消除）。
+- **公平性与边界说明**：Default 对比双方分辨率完全一致（`1600×1066`）。基线 Quality 运行在 `2048×1364`/`1365`，新版 Quality 运行在 `1600×1066`，且三组均触及本次 `500,000` 测试上限（官方 Quality 默认上限为 `1,000,000`；在 Courtyard 上未撞顶的新版 Default 465K 高斯分值高于撞顶的新版 Quality）。由于多视角步进每步顺序处理 2–8 张图，总训练耗时略高于旧版单视角步数，但单次视角处理耗时从 `16.8–40.3 ms` 降至 `12.9–21.0 ms`。结构张量预计算（ST）耗时 `0.132–0.343 s`。
+
+## 历史 v3.7 已知位姿实测（移植前）
 
 每个版本均按 4 个场景 × 3 种预设等权计算算术平均值，百分比按各版本均值之比计算。[逐项数据](benchmarks/m6.csv) 覆盖三个版本，旧版记录中没有的字段留空。
 

@@ -22,7 +22,7 @@ LIBTOOL    := xcrun -sdk macosx libtool
 SWIFTC     := xcrun -sdk macosx swiftc
 IOS_SWIFTC := xcrun -sdk iphoneos swiftc
 
-SHADERS   := Projection RadixSort RasterForward LossAndSuperTiles RasterBackward OptimizerAndDensity
+SHADERS   := Projection RadixSort RasterForward LossAndSuperTiles RasterBackward OptimizerAndDensity StructureTensor
 AIR_FILES := $(addprefix $(BUILD_DIR)/,$(addsuffix .air,$(SHADERS)))
 METALLIB_OUT := $(BUILD_DIR)/instantgs.metallib
 
@@ -64,7 +64,7 @@ $(BUILD_DIR)/%.air: Shaders/%.metal Shaders/CommonTypes.h | $(BUILD_DIR)
 $(METALLIB_OUT): $(AIR_FILES)
 	$(METALLIB) $(AIR_FILES) -o $@
 
-$(BUILD_DIR)/InstantGSEngine.o: Core/InstantGSEngine.mm Core/InstantGSEngine.hpp Core/InstantGSMath.hpp Core/DemoRecorder.hpp Core/PlyExporter.hpp Shaders/CommonTypes.h | $(BUILD_DIR)
+$(BUILD_DIR)/InstantGSEngine.o: Core/InstantGSEngine.mm Core/InstantGSEngine.hpp Core/InstantGSMath.hpp Core/OfficialDensity.hpp Core/DemoRecorder.hpp Core/PlyExporter.hpp Shaders/CommonTypes.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXX_FLAGS) -c $< -o $@
 
 $(BUILD_DIR)/ColmapIO.o: Core/ColmapIO.mm Core/ColmapIO.hpp Core/InstantGSMath.hpp | $(BUILD_DIR)
@@ -82,7 +82,7 @@ $(LIB_CORE): $(CORE_OBJS)
 $(CLI_BIN): Core/CLI_main.mm $(LIB_CORE) $(METALLIB_OUT)
 	$(CXX) $(OBJCXX_FLAGS) $< $(LIB_CORE) $(APPLE_FRAMEWORKS) -o $@
 
-$(TEST_BIN): Tests/test_fp64_parity.mm $(LIB_CORE) $(METALLIB_OUT)
+$(TEST_BIN): Tests/test_fp64_parity.mm Core/OfficialDensity.hpp $(LIB_CORE) $(METALLIB_OUT)
 	$(CXX) $(OBJCXX_FLAGS) $< $(LIB_CORE) $(APPLE_FRAMEWORKS) -o $@
 
 app: $(CLI_BIN) Apps/Shared/FramePresenter.swift Apps/MacViewer/VideoImport.swift Apps/MacViewer/MacViewerApp.swift Apps/MacViewer/MetalView.swift Apps/MacViewer/BridgingHeader.h
@@ -143,7 +143,7 @@ all: $(TEST_BIN)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(TEST_BIN): Tests/test_fp64_parity.mm Core/PlyExporter.cpp Core/InstantGSMath.hpp Core/PlyExporter.hpp Shaders/CommonTypes.h | $(BUILD_DIR)
+$(TEST_BIN): Tests/test_fp64_parity.mm Core/PlyExporter.cpp Core/InstantGSMath.hpp Core/OfficialDensity.hpp Core/PlyExporter.hpp Shaders/CommonTypes.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -x c++ Tests/test_fp64_parity.mm Core/PlyExporter.cpp -o $@
 
 test: $(TEST_BIN)

@@ -4,6 +4,7 @@
 #include "InstantGSEngine.hpp"
 #include "DemoRecorder.hpp"
 #include "InstantGSMath.hpp"
+#include "OfficialDensity.hpp"
 #include "PlyExporter.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <sstream>
 
@@ -26,40 +28,6 @@
 namespace fs = std::filesystem;
 
 namespace igs {
-
-EngineConfig make_preset_config(TrainingPreset preset) {
-    EngineConfig c{};
-    switch (preset) {
-        case TrainingPreset::Fast:
-            c.max_gaussians      = 300000u;
-            c.total_iterations   = 800u;
-            c.batch_steps        = 20u;
-            c.backend            = IGS_BACKEND_SIMD_BUTTERFLY;
-            c.loss_mode          = IGS_LOSS_STANDARD;
-            c.active_tiles_ratio = 0.60f;
-            c.max_image_dim      = 1280;
-            break;
-        case TrainingPreset::Default:
-            c.max_gaussians      = 500000u;
-            c.total_iterations   = 1500u;
-            c.batch_steps        = 20u;
-            c.backend            = IGS_BACKEND_SIMD_BUTTERFLY;
-            c.loss_mode          = IGS_LOSS_STANDARD;
-            c.active_tiles_ratio = 0.70f;
-            c.max_image_dim      = 1600;
-            break;
-        case TrainingPreset::Quality:
-            c.max_gaussians      = 1000000u;
-            c.total_iterations   = 3500u;
-            c.batch_steps        = 20u;
-            c.backend            = IGS_BACKEND_SIMD_BUTTERFLY;
-            c.loss_mode          = IGS_LOSS_EDGE_AWARE;
-            c.active_tiles_ratio = 0.90f;
-            c.max_image_dim      = 2048;
-            break;
-    }
-    return c;
-}
 
 namespace {
 
@@ -146,10 +114,16 @@ struct InstantGSEngine::Impl {
     float    elapsed_sec     = 0.0f;
     float    last_eval_psnr      = 0.0f;
     float    last_eval_ssim      = 0.0f;
-    uint32_t cur_pyr_level           = 0u;
-    uint32_t last_opacity_flush_iter = 0u;
-    bool     mid_flush1_done         = false;
-    bool     mid_flush2_done         = false;
+    uint32_t cur_pyr_level           = 3u;
+    uint32_t moments_zeroed_step     = 0u;
+    bool     ema_active              = false;
+    uint32_t ema_steps               = 0u;
+    uint32_t ema_base_step           = 0u;
+    double   structure_tensor_sec    = 0.0;
+    OfficialSchedule schedule{};
+    CameraBatchSampler batch_sampler{};
+    std::vector<std::vector<uint32_t>> planned_batches;
+    std::vector<std::array<bool, 4>> st_needed;
 
     // Top/Bottom Split-Screen comparison snapshot state
     uint32_t            split_snapshot_step = 0u;
@@ -161,20 +135,9 @@ struct InstantGSEngine::Impl {
     std::vector<uint32_t> epoch_deck;
     size_t                epoch_cursor = 0u;
 
-    uint32_t next_train_frame_index() {
-        const size_t n_train = dataset.train_indices.size();
-        if (n_train == 0u) return 0u;
-        if (epoch_deck.size() != n_train || epoch_cursor >= n_train) {
-            epoch_deck = dataset.train_indices;
-            std::shuffle(epoch_deck.begin(), epoch_deck.end(), rng);
-            epoch_cursor = 0u;
-        }
-        return epoch_deck[epoch_cursor++];
-    }
-
     uint32_t pyramid_level_for_iter(uint32_t iter_1based) const {
-        float progress = float(iter_1based) / float(std::max(1u, cfg.total_iterations));
-        return (progress < 0.08f) ? 0u : ((progress < 0.20f) ? 1u : 2u);
+        if (iter_1based < schedule.steps.size()) return schedule.steps[iter_1based].pyr_level;
+        return 3u;
     }
 
 #if defined(__APPLE__)
@@ -194,22 +157,39 @@ struct InstantGSEngine::Impl {
     id<MTLComputePipelineState> pso_radix_scatter     = nil;
     id<MTLComputePipelineState> pso_clear_ranges      = nil;
     id<MTLComputePipelineState> pso_build_ranges      = nil;
-    id<MTLComputePipelineState> pso_raster_fwd        = nil;
-    id<MTLComputePipelineState> pso_loss_supertiles   = nil;
-    id<MTLComputePipelineState> pso_select_supertiles = nil;
-    id<MTLComputePipelineState> pso_update_supertiles = nil;
-    id<MTLComputePipelineState> pso_bwd_matrix        = nil;
-    id<MTLComputePipelineState> pso_bwd_butterfly     = nil;
-    id<MTLComputePipelineState> pso_bwd_atomic        = nil;
-    id<MTLComputePipelineState> pso_compact_vis       = nil;
-    id<MTLComputePipelineState> pso_finalize_vis      = nil;
-    id<MTLComputePipelineState> pso_fused_adam_vis    = nil;
-    id<MTLComputePipelineState> pso_update_vis_sh     = nil;
-    id<MTLComputePipelineState> pso_fused_adam        = nil;
-    id<MTLComputePipelineState> pso_sobel_seed        = nil;
-    id<MTLComputePipelineState> pso_fisher_prune      = nil;
-    id<MTLComputePipelineState> pso_split_clone       = nil;
-    id<MTLComputePipelineState> pso_composite_split   = nil;
+    id<MTLComputePipelineState> pso_raster_fwd          = nil;
+    id<MTLComputePipelineState> pso_loss_supertiles     = nil;
+    id<MTLComputePipelineState> pso_official_loss_3x3   = nil;
+    id<MTLComputePipelineState> pso_select_supertiles   = nil;
+    id<MTLComputePipelineState> pso_update_supertiles   = nil;
+    id<MTLComputePipelineState> pso_bwd_matrix          = nil;
+    id<MTLComputePipelineState> pso_bwd_butterfly       = nil;
+    id<MTLComputePipelineState> pso_bwd_atomic          = nil;
+    id<MTLComputePipelineState> pso_compact_vis         = nil;
+    id<MTLComputePipelineState> pso_finalize_vis        = nil;
+    id<MTLComputePipelineState> pso_fused_adam_vis      = nil;
+    id<MTLComputePipelineState> pso_update_vis_sh       = nil;
+    id<MTLComputePipelineState> pso_fused_adam          = nil;
+    id<MTLComputePipelineState> pso_sobel_seed          = nil;
+    id<MTLComputePipelineState> pso_fisher_prune        = nil;
+    id<MTLComputePipelineState> pso_split_clone         = nil;
+    id<MTLComputePipelineState> pso_composite_split     = nil;
+    // Official InstantGS kernels
+    id<MTLComputePipelineState> pso_zero_batch_grads    = nil;
+    id<MTLComputePipelineState> pso_freq_stats_official = nil;
+    id<MTLComputePipelineState> pso_accum_view_bwd3d    = nil;
+    id<MTLComputePipelineState> pso_official_sparse_adam = nil;
+    id<MTLComputePipelineState> pso_update_official_sh  = nil;
+    // Multiscale Structure Tensor kernels
+    id<MTLComputePipelineState> pso_st_to_planar        = nil;
+    id<MTLComputePipelineState> pso_st_blur_h           = nil;
+    id<MTLComputePipelineState> pso_st_blur_v           = nil;
+    id<MTLComputePipelineState> pso_st_sobel_prod       = nil;
+    id<MTLComputePipelineState> pso_st_max_partial      = nil;
+    id<MTLComputePipelineState> pso_st_max_final        = nil;
+    id<MTLComputePipelineState> pso_st_downsample       = nil;
+    id<MTLComputePipelineState> pso_st_band_diff        = nil;
+    id<MTLComputePipelineState> pso_st_accum            = nil;
 
     // Unified memory (MTLResourceStorageModeShared) bounded pool buffers
     id<MTLBuffer> buf_gaussians        = nil;
@@ -255,6 +235,24 @@ struct InstantGSEngine::Impl {
     id<MTLBuffer> buf_vis_sh_indirect  = nil;
     id<MTLBuffer> buf_sh_step_slots    = nil;
 
+    // Official InstantGS buffers
+    id<MTLBuffer> buf_cov2d_depth        = nil;
+    id<MTLBuffer> buf_abs_mean2d         = nil;
+    id<MTLBuffer> buf_batch_grad3d       = nil;
+    id<MTLBuffer> buf_batch_sh_grad      = nil;
+    id<MTLBuffer> buf_sh_adam_moments    = nil;
+    id<MTLBuffer> buf_off_densify_stats  = nil;
+    id<MTLBuffer> buf_freq_stats         = nil;
+    id<MTLBuffer> buf_probe_count        = nil;
+    id<MTLBuffer> buf_probe_lossgrad     = nil;
+    id<MTLBuffer> buf_probe_slots        = nil;
+    id<MTLBuffer> buf_ema_residuals      = nil;
+    id<MTLBuffer> buf_view_vis_bits      = nil;
+    id<MTLBuffer> buf_view_grad_nonzero  = nil;
+    id<MTLBuffer> buf_entropy_counts     = nil;
+    id<MTLBuffer> buf_compact_box_mult   = nil;
+    id<MTLBuffer> buf_freq_t_thresh      = nil;
+
     // Frozen Comparison Snapshot (Top Half) + Split-Screen Compositing Buffers
     id<MTLBuffer> buf_comp_gaussians   = nil;
     id<MTLBuffer> buf_comp_sh_quant    = nil;
@@ -262,8 +260,9 @@ struct InstantGSEngine::Impl {
     id<MTLBuffer> buf_comp_rgba8       = nil;
     id<MTLBuffer> buf_split_rgba8      = nil;
 
-    // Cached UMA target buffers for training frames [frame_idx][pyr_level]
-    std::vector<std::array<id<MTLBuffer>, 3>> frame_target_bufs;
+    // Cached UMA target buffers & FP16 structure tensor maps [frame_idx][pyr_level (0..3)]
+    std::vector<std::array<id<MTLBuffer>, 4>> frame_target_bufs;
+    std::vector<std::array<id<MTLBuffer>, 4>> frame_st_maps;
 
     bool build_pipelines(const std::string& metallib_path) {
         NSError* err = nil;
@@ -321,6 +320,7 @@ struct InstantGSEngine::Impl {
                     slurp("LossAndSuperTiles.metal", true);
                     slurp("RasterBackward.metal", true);
                     slurp("OptimizerAndDensity.metal", true);
+                    slurp("StructureTensor.metal", true);
 
                     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
                     opts.languageVersion = MTLLanguageVersion3_1;
@@ -363,88 +363,61 @@ struct InstantGSEngine::Impl {
         pso_radix_scatter     = make_pso(@"kRadixScatter256");
         pso_clear_ranges      = make_pso(@"kClearTileRanges");
         pso_build_ranges      = make_pso(@"kBuildTileRanges");
-        pso_raster_fwd        = make_pso(@"kRasterizeForward16x16");
-        pso_loss_supertiles   = make_pso(@"kFusedLossAndSuperTiles");
-        pso_select_supertiles = make_pso(@"kSelectActiveSuperTilesForView");
-        pso_update_supertiles = make_pso(@"kUpdateSuperTileEMAForView");
-        pso_bwd_matrix        = make_pso(@"kBackwardSimdgroupMatrix");
-        pso_bwd_butterfly     = make_pso(@"kBackwardSimdButterfly");
-        pso_bwd_atomic        = make_pso(@"kBackwardNaiveAtomic");
-        pso_compact_vis       = make_pso(@"kCompactVisibleGaussians");
-        pso_finalize_vis      = make_pso(@"kFinalizeVisibleIndirect");
-        pso_fused_adam_vis    = make_pso(@"kFusedProjBackwardAndSparseAdam");
-        pso_update_vis_sh     = make_pso(@"kUpdateVisibleSHBlocks");
-        pso_fused_adam        = make_pso(@"kFusedProjectBackwardAndSparseAdam");
-        pso_sobel_seed        = make_pso(@"kSobelStructureTensorSeed");
-        pso_fisher_prune      = make_pso(@"kFisherPruneAndCollectFreeSlots");
-        pso_split_clone       = make_pso(@"kCoherenceGatedSplitAndClone");
-        pso_composite_split   = make_pso(@"kCompositeSplitScreenRGBA8");
+        pso_raster_fwd           = make_pso(@"kRasterizeForward16x16");
+        pso_loss_supertiles      = make_pso(@"kFusedLossAndSuperTiles");
+        pso_official_loss_3x3    = make_pso(@"kOfficialFusedLoss3x3");
+        pso_select_supertiles    = make_pso(@"kSelectActiveSuperTilesForView");
+        pso_update_supertiles    = make_pso(@"kUpdateSuperTileEMAForView");
+        pso_bwd_matrix           = make_pso(@"kBackwardSimdgroupMatrix");
+        pso_bwd_butterfly        = make_pso(@"kBackwardSimdButterfly");
+        pso_bwd_atomic           = make_pso(@"kBackwardNaiveAtomic");
+        pso_compact_vis          = make_pso(@"kCompactVisibleGaussians");
+        pso_finalize_vis         = make_pso(@"kFinalizeVisibleIndirect");
+        pso_fused_adam_vis       = make_pso(@"kFusedProjBackwardAndSparseAdam");
+        pso_update_vis_sh        = make_pso(@"kUpdateVisibleSHBlocks");
+        pso_fused_adam           = make_pso(@"kFusedProjectBackwardAndSparseAdam");
+        pso_sobel_seed           = make_pso(@"kSobelStructureTensorSeed");
+        pso_fisher_prune         = make_pso(@"kFisherPruneAndCollectFreeSlots");
+        pso_split_clone          = make_pso(@"kCoherenceGatedSplitAndClone");
+        pso_composite_split      = make_pso(@"kCompositeSplitScreenRGBA8");
+        pso_zero_batch_grads     = make_pso(@"kZeroBatchGrads");
+        pso_freq_stats_official  = make_pso(@"kUpdateFreqStatsOfficial");
+        pso_accum_view_bwd3d     = make_pso(@"kAccumulateViewBackward3D");
+        pso_official_sparse_adam = make_pso(@"kOfficialSparseAdamStep");
+        pso_update_official_sh   = make_pso(@"kUpdateOfficialSHBlocks");
+        pso_st_to_planar         = make_pso(@"kSTInterleavedToPlanar");
+        pso_st_blur_h            = make_pso(@"kSTGaussianBlurH");
+        pso_st_blur_v            = make_pso(@"kSTGaussianBlurV");
+        pso_st_sobel_prod        = make_pso(@"kSTSobelProducts");
+        pso_st_max_partial       = make_pso(@"kSTReduceMaxTracePartial");
+        pso_st_max_final         = make_pso(@"kSTReduceMaxTraceFinal");
+        pso_st_downsample        = make_pso(@"kSTDownsampleBilinear");
+        pso_st_band_diff         = make_pso(@"kSTBandDiff");
+        pso_st_accum             = make_pso(@"kSTMultiscaleAccumulate");
 
         return (pso_project_count && pso_emit_pairs && pso_scan_block && pso_scan_add &&
                 pso_scan_meta && pso_scan_add_meta && pso_finalize_total &&
                 pso_radix_hist && pso_radix_scatter && pso_clear_ranges &&
                 pso_build_ranges && pso_raster_fwd && pso_loss_supertiles &&
-                pso_select_supertiles && pso_update_supertiles && pso_bwd_matrix &&
-                pso_bwd_butterfly && pso_bwd_atomic && pso_compact_vis &&
-                pso_finalize_vis && pso_fused_adam_vis && pso_update_vis_sh &&
-                pso_fused_adam && pso_sobel_seed && pso_fisher_prune &&
-                pso_split_clone && pso_composite_split);
+                pso_official_loss_3x3 && pso_select_supertiles && pso_update_supertiles &&
+                pso_bwd_matrix && pso_bwd_butterfly && pso_bwd_atomic &&
+                pso_compact_vis && pso_finalize_vis && pso_fused_adam_vis &&
+                pso_update_vis_sh && pso_fused_adam && pso_sobel_seed &&
+                pso_fisher_prune && pso_split_clone && pso_composite_split &&
+                pso_zero_batch_grads && pso_freq_stats_official &&
+                pso_accum_view_bwd3d && pso_official_sparse_adam &&
+                pso_update_official_sh && pso_st_to_planar && pso_st_blur_h &&
+                pso_st_blur_v && pso_st_sobel_prod && pso_st_max_partial &&
+                pso_st_max_final && pso_st_downsample && pso_st_band_diff &&
+                pso_st_accum);
     }
 
     void reset_active_tile_state(uint32_t pyr_level) {
-        const uint32_t prev_pyr = cur_pyr_level;
         cur_pyr_level = pyr_level;
-
         std::memset(buf_active_bits.contents,      0xFF, buf_active_bits.length);
         std::memset(buf_supertile_ema.contents,    0,    buf_supertile_ema.length);
         std::memset(buf_supertile_cur.contents,    0,    buf_supertile_cur.length);
         std::memset(buf_supertile_seeded.contents, 0,    buf_supertile_seeded.length);
-
-        if (pyr_level > prev_pyr && pool_watermark > 0u) {
-            const uint32_t upsample_levels = pyr_level - prev_pyr;
-            float m_scale = 1.0f;
-            float v_scale = 1.0f;
-            for (uint32_t u = 0u; u < upsample_levels; ++u) {
-                m_scale *= 0.25f;
-                v_scale *= 0.0625f;
-            }
-            auto* adam_ptr = static_cast<IGSAdamContinuousSlot*>(buf_adam_slots.contents);
-            for (uint32_t i = 0u; i < pool_watermark; ++i) {
-                for (uint32_t f = 0u; f < 14u; ++f) {
-                    adam_ptr[i].m[f] *= m_scale;
-                    adam_ptr[i].v[f] *= v_scale;
-                }
-            }
-
-            // Dual-transition floater opacity cap: <= 0.20 at pyr 0 -> 1, <= 0.07 at pyr 1 -> 2.
-            // Clears Adam opacity momentum and opens a 180-step post-flush prune grace window.
-            if ((prev_pyr == 0u && pyr_level == 1u) || (prev_pyr == 1u && pyr_level == 2u)) {
-                const float max_logit = (pyr_level == 1u) ? -1.38629436f : -2.58668934f;
-                auto* g_ptr = static_cast<IGSGaussian3D*>(buf_gaussians.contents);
-                for (uint32_t i = 0u; i < pool_watermark; ++i) {
-                    if ((igs_meta_flags(g_ptr[i].meta) & IGS_FLAG_ALIVE) != 0u) {
-                        g_ptr[i].opacity_raw = std::min(g_ptr[i].opacity_raw, max_logit);
-                    }
-                    adam_ptr[i].m[3] = 0.0f;
-                    adam_ptr[i].v[3] = 0.0f;
-                }
-                last_opacity_flush_iter = current_iter;
-            }
-        }
-    }
-
-    void flush_fullres_floaters(float max_logit) {
-        if (pool_watermark == 0u) return;
-        auto* g_ptr    = static_cast<IGSGaussian3D*>(buf_gaussians.contents);
-        auto* adam_ptr = static_cast<IGSAdamContinuousSlot*>(buf_adam_slots.contents);
-        for (uint32_t i = 0u; i < pool_watermark; ++i) {
-            if ((igs_meta_flags(g_ptr[i].meta) & IGS_FLAG_ALIVE) != 0u) {
-                g_ptr[i].opacity_raw = std::min(g_ptr[i].opacity_raw, max_logit);
-            }
-            adam_ptr[i].m[3] = 0.0f;
-            adam_ptr[i].v[3] = 0.0f;
-        }
-        last_opacity_flush_iter = current_iter;
     }
 
     void ensure_projection_sort_capacity(uint32_t min_gaussians) {
@@ -551,23 +524,82 @@ struct InstantGSEngine::Impl {
         buf_vis_indirect     = [device newBufferWithLength:sizeof(IGSIndirectDispatchArgs) options:uma];
         buf_vis_sh_indirect  = [device newBufferWithLength:sizeof(IGSIndirectDispatchArgs) options:uma];
         buf_sh_step_slots    = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSSHVisibleStepSlot) options:uma];
+
+        // Official InstantGS buffers
+        buf_cov2d_depth       = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSCov2DDepth) options:uma];
+        buf_abs_mean2d        = [device newBufferWithLength:size_t(padded_g) * 2u * sizeof(float) options:uma];
+        buf_batch_grad3d      = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSBatchGrad3D) options:uma];
+        buf_batch_sh_grad     = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSSHBatchGrad) options:uma];
+        buf_sh_adam_moments   = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSSHAdamBandMoments) options:uma];
+        buf_off_densify_stats = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSOfficialDensifyStats) options:uma];
+        buf_ema_residuals     = [device newBufferWithLength:size_t(padded_g) * 4u * sizeof(float) options:uma];
+        buf_view_vis_bits     = [device newBufferWithLength:size_t(padded_g) * sizeof(uint32_t) options:uma];
+        buf_view_grad_nonzero = [device newBufferWithLength:size_t(padded_g) * sizeof(uint32_t) options:uma];
+        buf_entropy_counts    = [device newBufferWithLength:size_t(IGS_MAX_BATCH_VIEWS) * sizeof(uint32_t) options:uma];
+        buf_compact_box_mult  = [device newBufferWithLength:16u options:uma];
+        buf_freq_t_thresh     = [device newBufferWithLength:16u options:uma];
+        buf_freq_stats        = nil;
+        buf_probe_count       = nil;
+        buf_probe_lossgrad    = nil;
+        buf_probe_slots       = nil;
+
         if (buf_comp_rgba8 != nil) {
             buf_comp_rgba8  = [device newBufferWithLength:size_t(max_pix) * 4u * sizeof(uint8_t) options:uma];
             buf_split_rgba8 = [device newBufferWithLength:size_t(max_pix) * 4u * sizeof(uint8_t) options:uma];
         }
 
-        std::memset(buf_gaussians.contents,       0, buf_gaussians.length);
-        std::memset(buf_sh_quant.contents,        0, buf_sh_quant.length);
-        std::memset(buf_sh_scales.contents,       0, buf_sh_scales.length);
-        std::memset(buf_grad2d.contents,          0, buf_grad2d.length);
-        std::memset(buf_d_color_abs.contents,     0, buf_d_color_abs.length);
-        std::memset(buf_adam_slots.contents,      0, buf_adam_slots.length);
-        std::memset(buf_densify_stats.contents,   0, buf_densify_stats.length);
-        std::memset(buf_vis_counters.contents,    0, buf_vis_counters.length);
-        std::memset(buf_vis_indirect.contents,    0, buf_vis_indirect.length);
-        std::memset(buf_vis_sh_indirect.contents, 0, buf_vis_sh_indirect.length);
+        std::memset(buf_gaussians.contents,         0, buf_gaussians.length);
+        std::memset(buf_sh_quant.contents,          0, buf_sh_quant.length);
+        std::memset(buf_sh_scales.contents,         0, buf_sh_scales.length);
+        std::memset(buf_grad2d.contents,            0, buf_grad2d.length);
+        std::memset(buf_d_color_abs.contents,       0, buf_d_color_abs.length);
+        std::memset(buf_adam_slots.contents,        0, buf_adam_slots.length);
+        std::memset(buf_densify_stats.contents,     0, buf_densify_stats.length);
+        std::memset(buf_vis_counters.contents,      0, buf_vis_counters.length);
+        std::memset(buf_vis_indirect.contents,      0, buf_vis_indirect.length);
+        std::memset(buf_vis_sh_indirect.contents,   0, buf_vis_sh_indirect.length);
+        std::memset(buf_cov2d_depth.contents,       0, buf_cov2d_depth.length);
+        std::memset(buf_abs_mean2d.contents,        0, buf_abs_mean2d.length);
+        std::memset(buf_batch_grad3d.contents,      0, buf_batch_grad3d.length);
+        std::memset(buf_batch_sh_grad.contents,     0, buf_batch_sh_grad.length);
+        std::memset(buf_sh_adam_moments.contents,   0, buf_sh_adam_moments.length);
+        std::memset(buf_off_densify_stats.contents, 0, buf_off_densify_stats.length);
+        std::memset(buf_ema_residuals.contents,     0, buf_ema_residuals.length);
+        std::memset(buf_view_vis_bits.contents,     0, buf_view_vis_bits.length);
+        std::memset(buf_view_grad_nonzero.contents, 0, buf_view_grad_nonzero.length);
+        std::memset(buf_entropy_counts.contents,    0, buf_entropy_counts.length);
+        float cbm = cfg.compact_box_mult;
+        float ftt = 0.9f;
+        std::memcpy(buf_compact_box_mult.contents, &cbm, sizeof(float));
+        std::memcpy(buf_freq_t_thresh.contents, &ftt, sizeof(float));
         cur_pyr_level = 0u;
         reset_active_tile_state(0u);
+    }
+
+    void allocate_structure_probe_buffers(bool need_freq, bool need_probes) {
+        const uint32_t padded_g = ((cfg.max_gaussians + 31u) / 32u) * 32u;
+        const MTLResourceOptions uma = MTLResourceStorageModeShared;
+        if (need_freq && !buf_freq_stats) {
+            buf_freq_stats = [device newBufferWithLength:size_t(padded_g) * sizeof(IGSOfficialFreqStats) options:uma];
+            std::memset(buf_freq_stats.contents, 0, buf_freq_stats.length);
+        }
+        if (need_probes && !buf_probe_count) {
+            buf_probe_count    = [device newBufferWithLength:size_t(padded_g) * IGS_PROBE_CELLS * sizeof(IGSProbeCount) options:uma];
+            buf_probe_lossgrad = [device newBufferWithLength:size_t(padded_g) * IGS_PROBE_CELLS * sizeof(float) options:uma];
+            buf_probe_slots    = [device newBufferWithLength:size_t(padded_g) * sizeof(uint32_t) options:uma];
+            std::memset(buf_probe_count.contents,    0, buf_probe_count.length);
+            std::memset(buf_probe_lossgrad.contents, 0, buf_probe_lossgrad.length);
+            auto* sp = static_cast<uint32_t*>(buf_probe_slots.contents);
+            for (uint32_t i = 0u; i < padded_g; ++i) sp[i] = i;
+        }
+    }
+
+    void release_structure_probe_buffers() {
+        buf_freq_stats = nil;
+        buf_probe_count = nil;
+        buf_probe_lossgrad = nil;
+        buf_probe_slots = nil;
+        frame_st_maps.clear();
     }
 
     // Encode 3-level exclusive prefix sum for known CPU length `count`
@@ -631,7 +663,8 @@ struct InstantGSEngine::Impl {
         id<MTLBuffer> pool_sh_scales,
         const IGSCameraParams& cam,
         const IGSTrainStepParams& step_params,
-        bool use_active_tile_mask)
+        bool use_active_tile_mask,
+        bool write_official_cov = false)
     {
         const MTLSize tg256 = MTLSizeMake(256, 1, 1);
         const uint32_t n_g = step_params.num_gaussians;
@@ -650,6 +683,9 @@ struct InstantGSEngine::Impl {
         [enc setBuffer:(use_active_tile_mask ? buf_active_bits : nil) offset:0 atIndex:5];
         [enc setBuffer:buf_projected offset:0 atIndex:6];
         [enc setBuffer:buf_tile_counts offset:0 atIndex:7];
+        [enc setBuffer:(write_official_cov ? buf_cov2d_depth : nil) offset:0 atIndex:8];
+        [enc setBuffer:nil offset:0 atIndex:9];
+        [enc setBuffer:buf_compact_box_mult offset:0 atIndex:10];
         [enc dispatchThreadgroups:MTLSizeMake((n_g + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
 
         // 2. Exclusive prefix sum on tile_counts -> pair_offsets + GPU sort dispatch meta (2,048 pairs/TG)
@@ -679,6 +715,7 @@ struct InstantGSEngine::Impl {
         [enc setBuffer:emit_keys offset:0 atIndex:6];
         [enc setBuffer:emit_vals offset:0 atIndex:7];
         [enc setBytes:&depth_bits length:sizeof(uint32_t) atIndex:8];
+        [enc setBuffer:buf_compact_box_mult offset:0 atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake((n_g + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
 
         // 4. Adaptive 3-pass (24-bit) / 4-pass (32-bit) GPU-driven indirect 8-pairs/thread RadixSort
@@ -787,11 +824,12 @@ struct InstantGSEngine::Impl {
         id<MTLComputeCommandEncoder> enc,
         const IGSCameraParams& cam,
         const IGSTrainStepParams& step_params,
-        bool use_active_tile_mask)
+        bool use_active_tile_mask,
+        bool write_official_cov = false)
     {
         encode_projection_and_radix_sort_for_pool(
             enc, buf_gaussians, buf_sh_quant, buf_sh_scales,
-            cam, step_params, use_active_tile_mask);
+            cam, step_params, use_active_tile_mask, write_official_cov);
     }
 
     void encode_render_pool_rgba8(
@@ -844,215 +882,507 @@ struct InstantGSEngine::Impl {
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     }
 
-    IGSTrainStepParams build_step_params(uint32_t iter_1based) {
-        IGSTrainStepParams p{};
-        float progress = float(iter_1based) / float(std::max(1u, cfg.total_iterations));
-        p.num_gaussians      = pool_watermark;
-        p.max_gaussians      = cfg.max_gaussians;
-        p.step_index         = iter_1based;
-        // Full-frame coverage during 1/4x & 1/2x warmup and final 25% polish
-        p.active_tiles_ratio = (cur_pyr_level < 2u || progress >= 0.75f) ? 1.0f : cfg.active_tiles_ratio;
+    id<MTLBuffer> make_gaussian_weights_buf(double sigma, int32_t& out_radius, uint32_t size_h, uint32_t size_w) {
+        int64_t ksize = std::min<int64_t>({int64_t(2.0 * 4.0 * sigma + 1.0) | 1,
+                                           int64_t(size_h - 1u) * 2 - 1,
+                                           int64_t(size_w - 1u) * 2 - 1});
+        ksize = std::max<int64_t>(3, ksize);
+        out_radius = int32_t(ksize / 2);
+        std::vector<float> hw(size_t(ksize), 0.0f);
+        double sum = 0.0;
+        for (int32_t k = -out_radius; k <= out_radius; ++k) {
+            double v = std::exp(-double(k * k) / (2.0 * sigma * sigma));
+            hw[size_t(k + out_radius)] = float(v);
+            sum += v;
+        }
+        for (float& w : hw) w = float(double(w) / sum);
+        return [device newBufferWithBytes:hw.data() length:hw.size() * sizeof(float) options:MTLResourceStorageModeShared];
+    }
 
-        // Progressive SH degree schedule: 0 -> 1 -> 2 -> 3
-        if (progress < 0.15f)      p.sh_degree = 0u;
-        else if (progress < 0.35f) p.sh_degree = 1u;
-        else if (progress < 0.60f) p.sh_degree = 2u;
-        else                       p.sh_degree = 3u;
+    id<MTLBuffer> compute_structure_tensor_map(uint32_t frame_idx, uint32_t pyr_level) {
+        const IGSCameraParams& cam = dataset.frames[frame_idx].pyramid_cams[pyr_level];
+        id<MTLBuffer> src_rgb = frame_target_bufs[frame_idx][pyr_level];
+        if (!src_rgb || cam.width < 8u || cam.height < 8u) return nil;
 
-        // Dynamic background mode
-        if (cfg.bg_mode == IGS_BG_WHITE) {
-            p.bg_r = 1.0f; p.bg_g = 1.0f; p.bg_b = 1.0f;
-        } else if (cfg.bg_mode == IGS_BG_RANDOM) {
-            std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-            p.bg_r = dist(rng); p.bg_g = dist(rng); p.bg_b = dist(rng);
-        } else if (cfg.bg_mode == IGS_BG_ALTERNATING) {
-            float v = (iter_1based & 1u) ? 1.0f : 0.0f;
-            p.bg_r = v; p.bg_g = v; p.bg_b = v;
-        } else {
-            p.bg_r = 0.0f; p.bg_g = 0.0f; p.bg_b = 0.0f;
+        const uint32_t W = cam.width;
+        const uint32_t H = cam.height;
+        const size_t plane = size_t(W) * size_t(H);
+        const MTLResourceOptions uma = MTLResourceStorageModeShared;
+
+        auto alloc_f = [&](size_t elems) {
+            return [device newBufferWithLength:std::max<size_t>(16u, elems * sizeof(float)) options:uma];
+        };
+
+        id<MTLBuffer> buf_raw      = alloc_f(3u * plane);
+        id<MTLBuffer> buf_tmp3     = alloc_f(3u * plane);
+        id<MTLBuffer> buf_smooth0  = alloc_f(3u * plane);
+        id<MTLBuffer> buf_prod     = alloc_f(3u * plane);
+        id<MTLBuffer> buf_base_st  = alloc_f(3u * plane);
+        uint32_t max_blocks        = std::max(1u, uint32_t((plane + 255u) / 256u));
+        id<MTLBuffer> buf_max_part = alloc_f(max_blocks);
+        id<MTLBuffer> buf_max_val  = alloc_f(1u);
+        id<MTLBuffer> out_map      = [device newBufferWithLength:plane * sizeof(uint16_t) options:uma];
+
+        const double kScales[4] = {1.0, 1.5, 2.25, 3.375};
+        int32_t r_base = 4;
+        id<MTLBuffer> w_base = make_gaussian_weights_buf(1.0, r_base, H, W);
+        // Clamp base radius to 4 matching kBaseRadius = 4
+        r_base = 4;
+        {
+            std::vector<float> wb(9u, 0.0f);
+            double s = 0.0;
+            for (int k = -4; k <= 4; ++k) { wb[size_t(k + 4)] = float(std::exp(-double(k * k) / 2.0)); s += wb[size_t(k + 4)]; }
+            for (float& w : wb) w = float(double(w) / s);
+            w_base = [device newBufferWithBytes:wb.data() length:wb.size() * sizeof(float) options:uma];
         }
 
-        p.loss_l1_weight    = 0.8f;
-        p.loss_dssim_weight = 0.2f;
-        p.loss_l2_weight    = 0.0f;
-        p.loss_edge_weight  = (cfg.loss_mode == IGS_LOSS_EDGE_AWARE) ? 0.05f : 0.0f;
+        auto enc_blur = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, id<MTLBuffer> tmp, id<MTLBuffer> dst,
+                            id<MTLBuffer> wbuf, int32_t rad, uint32_t bw, uint32_t bh, uint32_t planes) {
+            struct { uint32_t width, height, planes; int32_t radius; } bp{bw, bh, planes, rad};
+            MTLSize grid = MTLSizeMake((bw + 15u) / 16u, (bh + 15u) / 16u, planes);
+            MTLSize tg   = MTLSizeMake(16, 16, 1);
+            [enc setComputePipelineState:pso_st_blur_h];
+            [enc setBuffer:src offset:0 atIndex:0];
+            [enc setBuffer:wbuf offset:0 atIndex:1];
+            [enc setBuffer:tmp offset:0 atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [enc setComputePipelineState:pso_st_blur_v];
+            [enc setBuffer:tmp offset:0 atIndex:0];
+            [enc setBuffer:wbuf offset:0 atIndex:1];
+            [enc setBuffer:dst offset:0 atIndex:2];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:3];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        };
 
-        // Epoch-scaled optimizer schedule tuned for 800..3500 step budgets
-        float step_mult = std::clamp(std::sqrt(3500.0f / float(std::max(400u, cfg.total_iterations))), 1.0f, 1.85f);
-        float ext = std::max(0.5f, dataset.scene_extent);
-        p.lr_pos     = ext * step_mult * std::exp(std::log(0.00026f) * (1.0f - progress) + std::log(0.0000035f) * progress);
-        p.lr_scale   = step_mult * std::exp(std::log(0.011f) * (1.0f - progress) + std::log(0.0035f) * progress);
-        p.lr_quat    = step_mult * std::exp(std::log(0.0035f) * (1.0f - progress) + std::log(0.0012f) * progress);
-        p.lr_opacity = std::exp(std::log(0.105f) * (1.0f - progress) + std::log(0.050f) * progress);
-        p.lr_dc      = step_mult * std::exp(std::log(0.0055f) * (1.0f - progress) + std::log(0.0022f) * progress);
-        p.lr_sh_ac   = p.lr_dc * 0.05f;
-        p.adam_beta1 = 0.80f;
-        p.adam_beta2 = 0.99f;
-        p.adam_eps   = 1e-8f;
-        p.scene_extent = ext;
-        const bool in_flush_grace  = (last_opacity_flush_iter > 0u) && (iter_1based <= last_opacity_flush_iter + 180u);
-        const bool suppress_fisher = (progress < 0.16f || iter_1based < 160u || in_flush_grace);
-        p.prune_fisher_thresh = suppress_fisher ? 0.0f : 0.0020f;
-        p.split_grad_thresh   = (dataset.points3d.size() < 60000u) ? 0.00016f : 0.00020f;
+        auto enc_ds = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, id<MTLBuffer> dst,
+                          id<MTLBuffer> max_tr, uint32_t in_w, uint32_t in_h,
+                          uint32_t out_w, uint32_t out_h, uint32_t planes, bool norm) {
+            struct {
+                uint32_t in_w, in_h, out_w, out_h, planes, normalize_by_max_trace;
+                float h_scale, w_scale;
+            } dp{in_w, in_h, out_w, out_h, planes, norm ? 1u : 0u,
+                 float(in_h) / float(out_h), float(in_w) / float(out_w)};
+            [enc setComputePipelineState:pso_st_downsample];
+            [enc setBuffer:src offset:0 atIndex:0];
+            [enc setBuffer:dst offset:0 atIndex:1];
+            [enc setBuffer:(norm ? max_tr : nil) offset:0 atIndex:2];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((out_w + 15u) / 16u, (out_h + 15u) / 16u, planes)
+                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        };
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        // 1. Interleaved -> planar + presmooth + Sobel products + base ST blur + max trace
+        [enc setComputePipelineState:pso_st_to_planar];
+        [enc setBuffer:src_rgb offset:0 atIndex:0];
+        [enc setBuffer:buf_raw offset:0 atIndex:1];
+        [enc setBytes:&W length:sizeof(uint32_t) atIndex:2];
+        [enc setBytes:&H length:sizeof(uint32_t) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((W + 15u) / 16u, (H + 15u) / 16u, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+        enc_blur(enc, buf_raw, buf_tmp3, buf_smooth0, w_base, r_base, W, H, 3u);
+
+        [enc setComputePipelineState:pso_st_sobel_prod];
+        [enc setBuffer:buf_smooth0 offset:0 atIndex:0];
+        [enc setBuffer:buf_prod offset:0 atIndex:1];
+        [enc setBytes:&W length:sizeof(uint32_t) atIndex:2];
+        [enc setBytes:&H length:sizeof(uint32_t) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((W + 15u) / 16u, (H + 15u) / 16u, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+        enc_blur(enc, buf_prod, buf_tmp3, buf_base_st, w_base, r_base, W, H, 3u);
+
+        uint32_t npix = uint32_t(plane);
+        [enc setComputePipelineState:pso_st_max_partial];
+        [enc setBuffer:buf_base_st offset:0 atIndex:0];
+        [enc setBuffer:buf_max_part offset:0 atIndex:1];
+        [enc setBytes:&npix length:sizeof(uint32_t) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(max_blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:pso_st_max_final];
+        [enc setBuffer:buf_max_part offset:0 atIndex:0];
+        [enc setBuffer:buf_max_val offset:0 atIndex:1];
+        [enc setBytes:&max_blocks length:sizeof(uint32_t) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // 2. 4 integration downsampled ST levels
+        id<MTLBuffer> st_low[4] = {};
+        uint32_t st_w[4] = {}, st_h[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            double sigma = kScales[i] * 3.0;
+            uint32_t ds = std::max<uint32_t>(1u, uint32_t(std::min({int64_t(sigma), int64_t(H / 4u), int64_t(W / 4u)})));
+            uint32_t lw = std::max<uint32_t>(2u, W / ds);
+            uint32_t lh = std::max<uint32_t>(2u, H / ds);
+            double sig_ds = sigma / (double(H) / double(lh));
+            int32_t rad = 2;
+            id<MTLBuffer> wb = make_gaussian_weights_buf(sig_ds, rad, lh, lw);
+            id<MTLBuffer> ds_in = alloc_f(3u * size_t(lw) * size_t(lh));
+            id<MTLBuffer> ds_tmp = alloc_f(3u * size_t(lw) * size_t(lh));
+            st_low[i] = alloc_f(3u * size_t(lw) * size_t(lh));
+            enc_ds(enc, buf_base_st, ds_in, buf_max_val, W, H, lw, lh, 3u, true);
+            enc_blur(enc, ds_in, ds_tmp, st_low[i], wb, rad, lw, lh, 3u);
+            st_w[i] = lw; st_h[i] = lh;
+        }
+
+        // 3. 3 band-response levels
+        id<MTLBuffer> band_low[3] = {};
+        uint32_t band_w[3] = {}, band_h[3] = {};
+        id<MTLBuffer> cur_img = buf_smooth0;
+        uint32_t cur_w = W, cur_h = H;
+        for (int i = 1; i < 4; ++i) {
+            double scale = kScales[i];
+            double prev  = kScales[i - 1];
+            double sigma_s = std::sqrt(std::max(1e-6, scale * scale - prev * prev));
+            bool upsampled = (i == 3);
+            uint32_t next_w = cur_w, next_h = cur_h;
+            id<MTLBuffer> next_img = nil;
+            if (upsampled) {
+                uint32_t ds = std::max<uint32_t>(1u, uint32_t(std::min({int64_t(sigma_s), int64_t(H / 4u), int64_t(W / 4u)})));
+                next_w = std::max<uint32_t>(2u, W / ds);
+                next_h = std::max<uint32_t>(2u, H / ds);
+                double sig_ds = sigma_s / (double(H) / double(next_h));
+                int32_t rad = 2;
+                id<MTLBuffer> ws = make_gaussian_weights_buf(sig_ds, rad, next_h, next_w);
+                id<MTLBuffer> ds_in = alloc_f(3u * size_t(next_w) * size_t(next_h));
+                id<MTLBuffer> ds_tmp = alloc_f(3u * size_t(next_w) * size_t(next_h));
+                next_img = alloc_f(3u * size_t(next_w) * size_t(next_h));
+                enc_ds(enc, cur_img, ds_in, nil, cur_w, cur_h, next_w, next_h, 3u, false);
+                enc_blur(enc, ds_in, ds_tmp, next_img, ws, rad, next_w, next_h, 3u);
+            } else {
+                int32_t rad = 2;
+                id<MTLBuffer> ws = make_gaussian_weights_buf(sigma_s, rad, cur_h, cur_w);
+                next_img = alloc_f(3u * size_t(cur_w) * size_t(cur_h));
+                enc_blur(enc, cur_img, buf_tmp3, next_img, ws, rad, cur_w, cur_h, 3u);
+            }
+
+            id<MTLBuffer> diff_full = alloc_f(size_t(cur_w) * size_t(cur_h));
+            struct {
+                uint32_t in_w, in_h, next_w, next_h, upsampled, pad0;
+                float h_scale, w_scale;
+            } bdp{cur_w, cur_h, next_w, next_h, upsampled ? 1u : 0u, 0u,
+                  float(next_h) / float(cur_h), float(next_w) / float(cur_w)};
+            [enc setComputePipelineState:pso_st_band_diff];
+            [enc setBuffer:cur_img offset:0 atIndex:0];
+            [enc setBuffer:next_img offset:0 atIndex:1];
+            [enc setBuffer:diff_full offset:0 atIndex:2];
+            [enc setBytes:&bdp length:sizeof(bdp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((cur_w + 15u) / 16u, (cur_h + 15u) / 16u, 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+            double sig_r = scale * 2.0;
+            uint32_t rds = std::max<uint32_t>(1u, uint32_t(std::min({int64_t(sig_r), int64_t(H / 4u), int64_t(W / 4u)})));
+            uint32_t bw = std::max<uint32_t>(2u, W / rds);
+            uint32_t bh = std::max<uint32_t>(2u, H / rds);
+            double sig_r_ds = sig_r / (double(H) / double(bh));
+            int32_t rrad = 2;
+            id<MTLBuffer> wr = make_gaussian_weights_buf(sig_r_ds, rrad, bh, bw);
+            id<MTLBuffer> b_ds = alloc_f(size_t(bw) * size_t(bh));
+            id<MTLBuffer> b_tmp = alloc_f(size_t(bw) * size_t(bh));
+            band_low[i - 1] = alloc_f(size_t(bw) * size_t(bh));
+            enc_ds(enc, diff_full, b_ds, nil, cur_w, cur_h, bw, bh, 1u, false);
+            enc_blur(enc, b_ds, b_tmp, band_low[i - 1], wr, rrad, bw, bh, 1u);
+            band_w[i - 1] = bw; band_h[i - 1] = bh;
+
+            cur_img = next_img;
+            cur_w = next_w;
+            cur_h = next_h;
+        }
+
+        // 4. Multiscale accumulate -> FP16 st_map [H * W]
+        struct {
+            uint32_t width, height;
+            uint32_t st_w[4], st_h[4];
+            uint32_t band_w[3], band_h[3];
+            float wavelength_sq_inv[4];
+        } ap{};
+        ap.width = W; ap.height = H;
+        for (int i = 0; i < 4; ++i) {
+            ap.st_w[i] = st_w[i]; ap.st_h[i] = st_h[i];
+            ap.wavelength_sq_inv[i] = float(1.0 / (kScales[i] * kScales[i]));
+        }
+        for (int i = 0; i < 3; ++i) { ap.band_w[i] = band_w[i]; ap.band_h[i] = band_h[i]; }
+
+        [enc setComputePipelineState:pso_st_accum];
+        [enc setBuffer:buf_raw offset:0 atIndex:0];
+        [enc setBuffer:buf_smooth0 offset:0 atIndex:1];
+        [enc setBuffer:st_low[0] offset:0 atIndex:2];
+        [enc setBuffer:st_low[1] offset:0 atIndex:3];
+        [enc setBuffer:st_low[2] offset:0 atIndex:4];
+        [enc setBuffer:st_low[3] offset:0 atIndex:5];
+        [enc setBuffer:band_low[0] offset:0 atIndex:6];
+        [enc setBuffer:band_low[1] offset:0 atIndex:7];
+        [enc setBuffer:band_low[2] offset:0 atIndex:8];
+        [enc setBuffer:out_map offset:0 atIndex:9];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake((W + 15u) / 16u, (H + 15u) / 16u, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return out_map;
+    }
+
+    IGSOfficialStepParams build_official_step_params(uint32_t iter_1based, uint32_t batch_size) const {
+        const auto& hp = schedule.hp;
+        const auto& st = schedule.steps[std::min<size_t>(iter_1based, schedule.steps.size() - 1u)];
+        IGSOfficialStepParams p{};
+        p.num_gaussians = pool_watermark;
+        p.sh_degree = st.sh_degree;
+        p.adam_step = std::max(1u, iter_1based);
+        p.batch_size = batch_size;
+        p.collect_densify_stats = st.collect_densify_stats ? 1u : 0u;
+        p.collect_freq_stats = (st.collect_freq_stats && buf_freq_stats != nil) ? 1u : 0u;
+        p.use_sparse_adam = st.use_sparse_adam ? 1u : 0u;
+        p.use_probes = (schedule.use_probes && buf_probe_count != nil) ? 1u : 0u;
+
+        if (cfg.bg_mode == IGS_BG_WHITE) { p.bg_r = 1.0f; p.bg_g = 1.0f; p.bg_b = 1.0f; }
+        else if (cfg.bg_mode == IGS_BG_ALTERNATING) { float v = (iter_1based & 1u) ? 1.0f : 0.0f; p.bg_r = v; p.bg_g = v; p.bg_b = v; }
+        else { p.bg_r = 0.0f; p.bg_g = 0.0f; p.bg_b = 0.0f; }
+        p.compact_box_mult = hp.compact_box_mult;
+
+        p.loss_l1_weight = 1.0f - hp.lambda_dssim;
+        p.loss_dssim_weight = hp.lambda_dssim;
+        p.loss_l2_weight = hp.lambda_l2;
+        p.loss_c1 = 0.0001f;
+        p.loss_c2 = 0.0009f;
+        p.active_tiles_ratio = 1.0f;
+
+        double bc1 = std::max(1e-8, 1.0 - std::pow(double(hp.adam_beta1), double(p.adam_step)));
+        double bc2_sqrt = std::sqrt(std::max(1e-12, 1.0 - std::pow(double(hp.adam_beta2), double(p.adam_step))));
+        p.xyz_step      = float(double(st.lr_pos) / bc1);
+        p.dc_step       = float(double(st.lr_dc) / bc1);
+        p.opacity_step  = float(double(st.lr_opacity) / bc1);
+        p.scale_step    = float(double(st.lr_scale) / bc1);
+        p.rotation_step = float(double(st.lr_quat) / bc1);
+        p.sh_step       = float(double(st.lr_sh_ac) / bc1);
+        p.opacity_raw_lr = st.lr_opacity;
+        p.scale_raw_lr   = st.lr_scale;
+        p.inv_bc2_sqrt   = float(1.0 / bc2_sqrt);
+        p.beta1          = hp.adam_beta1;
+        p.beta2          = hp.adam_beta2;
+        p.eps            = hp.adam_eps;
+        p.entropy_weight = st.entropy_weight;
+        p.scale_reg      = st.scale_reg;
+        p.entropy_prob_cutoff = 1e-6f;
+        p.penalty_limit       = 10.0f;
+        p.ema_weight          = (ema_active && hp.ema_decay > 0.0f)
+            ? float(std::pow(double(hp.ema_decay), -double(ema_steps - ema_base_step)))
+            : 0.0f;
+        p.freq_opacity_thresh = hp.freq_opacity_thresh;
+        float fg = 0.1f * hp.structure_grad_thresh;
+        p.freq_grad_thresh2 = fg * fg;
+        p.freq_transmittance_thresh = hp.freq_transmittance_thresh;
+        p.eta_high_thresh = hp.eta_high_thresh;
+        p.eta_low_thresh  = hp.eta_low_thresh;
+        p.probe_radius    = hp.probe_radius;
+        return p;
+    }
+
+    IGSTrainStepParams build_step_params(uint32_t iter_1based) {
+        IGSOfficialStepParams op = build_official_step_params(iter_1based, 1u);
+        IGSTrainStepParams p{};
+        p.num_gaussians      = op.num_gaussians;
+        p.max_gaussians      = cfg.max_gaussians;
+        p.step_index         = iter_1based;
+        p.active_tiles_ratio = 1.0f;
+        p.sh_degree          = op.sh_degree;
+        p.bg_r = op.bg_r; p.bg_g = op.bg_g; p.bg_b = op.bg_b;
+        if (cfg.bg_mode == IGS_BG_RANDOM) {
+            std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+            p.bg_r = dist(rng); p.bg_g = dist(rng); p.bg_b = dist(rng);
+        }
+        p.loss_l1_weight    = op.loss_l1_weight;
+        p.loss_dssim_weight = op.loss_dssim_weight;
+        p.loss_l2_weight    = op.loss_l2_weight;
+        p.loss_edge_weight  = (cfg.loss_mode == IGS_LOSS_EDGE_AWARE) ? 0.05f : 0.0f;
+        p.scene_extent      = std::max(0.5f, dataset.scene_extent);
         return p;
     }
 
     void encode_one_training_step(id<MTLComputeCommandEncoder> enc, uint32_t iter_1based) {
         if (dataset.train_indices.empty() || pool_watermark == 0u) return;
 
-        // Note: pyramid level transitions are flushed between waitUntilCompleted command buffers
-        // in train_steps() so CPU UMA resets never race in-flight GPU work!
-        const uint32_t pyr = cur_pyr_level;
-
-        uint32_t frame_idx = next_train_frame_index();
-        const IGSCameraParams& cam = dataset.frames[frame_idx].pyramid_cams[pyr];
-        id<MTLBuffer> target_buf   = frame_target_bufs[frame_idx][pyr];
-
+        const uint32_t pyr = pyramid_level_for_iter(iter_1based);
+        cur_pyr_level = pyr;
+        const auto& batch = (iter_1based < planned_batches.size() && !planned_batches[iter_1based].empty())
+            ? planned_batches[iter_1based]
+            : std::vector<uint32_t>{dataset.train_indices[iter_1based % dataset.train_indices.size()]};
+        const uint32_t B = uint32_t(batch.size());
+        IGSOfficialStepParams op = build_official_step_params(iter_1based, B);
         IGSTrainStepParams sp = build_step_params(iter_1based);
+        op.bg_r = sp.bg_r; op.bg_g = sp.bg_g; op.bg_b = sp.bg_b;
 
-        IGSSuperTileViewParams vp{};
-        vp.frame_idx          = frame_idx;
-        vp.max_st_per_view    = max_st_per_view;
-        vp.step_index         = iter_1based;
-        vp.active_tiles_ratio = sp.active_tiles_ratio;
+        const uint32_t n_g = pool_watermark;
+        const uint32_t zero_sh = (op.sh_degree > 0u) ? 1u : 0u;
+        const MTLSize tg256 = MTLSizeMake(256, 1, 1);
 
-        // 0. Per-View 32x32 Super-Tile Selection -> active_tile_bits, active_tile_list & indirect args
-        [enc setComputePipelineState:pso_select_supertiles];
-        [enc setBuffer:buf_supertile_ema offset:0 atIndex:0];
-        [enc setBuffer:buf_supertile_seeded offset:0 atIndex:1];
-        [enc setBuffer:buf_supertile_cur offset:0 atIndex:2];
-        [enc setBuffer:buf_active_bits offset:0 atIndex:3];
-        [enc setBuffer:buf_active_list offset:0 atIndex:4];
-        [enc setBuffer:buf_tile_indirect offset:0 atIndex:5];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:6];
-        [enc setBytes:&vp length:sizeof(IGSSuperTileViewParams) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // 0. Zero multi-view batch accumulation buffers
+        [enc setComputePipelineState:pso_zero_batch_grads];
+        [enc setBuffer:buf_batch_grad3d offset:0 atIndex:0];
+        [enc setBuffer:buf_batch_sh_grad offset:0 atIndex:1];
+        [enc setBuffer:buf_view_vis_bits offset:0 atIndex:2];
+        [enc setBuffer:buf_view_grad_nonzero offset:0 atIndex:3];
+        [enc setBuffer:buf_entropy_counts offset:0 atIndex:4];
+        [enc setBytes:&n_g length:sizeof(uint32_t) atIndex:5];
+        [enc setBytes:&zero_sh length:sizeof(uint32_t) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((std::max(n_g, IGS_MAX_BATCH_VIEWS) + 255u) / 256u, 1, 1)
+            threadsPerThreadgroup:tg256];
 
-        // 1. Project + RadixSort + TileRanges (masked to active tiles of frame_idx)
-        const bool use_mask = (sp.active_tiles_ratio < 0.999f);
-        encode_projection_and_radix_sort(enc, cam, sp, use_mask);
-
-        // 2. Indirect Tile Forward Rasterization (16x16 — renders ONLY active tiles!)
-        [enc setComputePipelineState:pso_raster_fwd];
-        [enc setBuffer:buf_projected offset:0 atIndex:0];
-        [enc setBuffer:buf_vals_a offset:0 atIndex:1];
-        [enc setBuffer:buf_tile_ranges offset:0 atIndex:2];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:3];
-        [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:4];
-        [enc setBuffer:buf_render_rgb offset:0 atIndex:5];
-        [enc setBuffer:buf_final_T offset:0 atIndex:6];
-        [enc setBuffer:buf_n_contrib offset:0 atIndex:7];
-        [enc setBuffer:nil offset:0 atIndex:8];
-        [enc setBuffer:buf_active_list offset:0 atIndex:9];
-        [enc dispatchThreadgroupsWithIndirectBuffer:buf_tile_indirect
-                               indirectBufferOffset:0
-                              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-        // 3. Indirect Threadgroup-Fused Loss with Coupled-Neumann Active-Tile Halo Clamp
-        [enc setComputePipelineState:pso_loss_supertiles];
-        [enc setBuffer:buf_render_rgb offset:0 atIndex:0];
-        [enc setBuffer:target_buf offset:0 atIndex:1];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:2];
-        [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:3];
-        [enc setBuffer:buf_dL_dpixel offset:0 atIndex:4];
-        [enc setBuffer:buf_loss_accum offset:0 atIndex:5];
-        [enc setBuffer:buf_supertile_cur offset:0 atIndex:6];
-        [enc setBuffer:buf_active_list offset:0 atIndex:7];
-        [enc setBuffer:buf_active_bits offset:0 atIndex:8];
-        [enc dispatchThreadgroupsWithIndirectBuffer:buf_tile_indirect
-                               indirectBufferOffset:0
-                              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-        // 4. Per-View Active-Only Super-Tile EMA Update (& mark view seeded on 100% full-frame step)
-        [enc setComputePipelineState:pso_update_supertiles];
-        [enc setBuffer:buf_supertile_ema offset:0 atIndex:0];
-        [enc setBuffer:buf_supertile_seeded offset:0 atIndex:1];
-        [enc setBuffer:buf_supertile_cur offset:0 atIndex:2];
-        [enc setBuffer:buf_active_bits offset:0 atIndex:3];
-        [enc setBuffer:buf_tile_indirect offset:0 atIndex:4];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:5];
-        [enc setBytes:&vp length:sizeof(IGSSuperTileViewParams) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        // 5. Selectable Tile Backward Kernel (Indirectly dispatched ONLY over active tiles!)
         id<MTLComputePipelineState> bwd_pso = pso_bwd_matrix;
         if (cfg.backend == IGS_BACKEND_SIMD_BUTTERFLY) bwd_pso = pso_bwd_butterfly;
         else if (cfg.backend == IGS_BACKEND_NAIVE_ATOMIC) bwd_pso = pso_bwd_atomic;
 
-        [enc setComputePipelineState:bwd_pso];
-        [enc setBuffer:buf_projected offset:0 atIndex:0];
-        [enc setBuffer:buf_vals_a offset:0 atIndex:1];
-        [enc setBuffer:buf_tile_ranges offset:0 atIndex:2];
-        [enc setBuffer:buf_active_list offset:0 atIndex:3];
-        [enc setBuffer:buf_final_T offset:0 atIndex:4];
-        [enc setBuffer:buf_n_contrib offset:0 atIndex:5];
-        [enc setBuffer:buf_dL_dpixel offset:0 atIndex:6];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:7];
-        [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:8];
-        [enc setBuffer:buf_grad2d offset:0 atIndex:9];
-        [enc setBuffer:buf_d_color_abs offset:0 atIndex:10];
-        [enc dispatchThreadgroupsWithIndirectBuffer:buf_tile_indirect
-                               indirectBufferOffset:0
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // 1. Sequential per-view fwd -> loss -> bwd -> freq/probes -> accum 3D (reuses single-view buffers!)
+        for (uint32_t v = 0u; v < B; ++v) {
+            uint32_t frame_idx = batch[v];
+            const IGSCameraParams& cam = dataset.frames[frame_idx].pyramid_cams[pyr];
+            id<MTLBuffer> target_buf   = frame_target_bufs[frame_idx][pyr];
+            if (!target_buf) continue;
 
-        // 6a. Compact visible Gaussians via simd_ballot -> buf_vis_ids + buf_vis_blocks (0 CPU readbacks!)
-        uint32_t padded_32 = ((sp.num_gaussians + 31u) / 32u) * 32u;
-        [enc setComputePipelineState:pso_compact_vis];
+            encode_projection_and_radix_sort(enc, cam, sp, false, true);
+
+            // Forward rasterization (full frame, 16x16 tiles)
+            [enc setComputePipelineState:pso_raster_fwd];
+            [enc setBuffer:buf_projected offset:0 atIndex:0];
+            [enc setBuffer:buf_vals_a offset:0 atIndex:1];
+            [enc setBuffer:buf_tile_ranges offset:0 atIndex:2];
+            [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:3];
+            [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:4];
+            [enc setBuffer:buf_render_rgb offset:0 atIndex:5];
+            [enc setBuffer:buf_final_T offset:0 atIndex:6];
+            [enc setBuffer:buf_n_contrib offset:0 atIndex:7];
+            [enc setBuffer:nil offset:0 atIndex:8];
+            [enc setBuffer:nil offset:0 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(cam.tiles_x, cam.tiles_y, 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+            // Loss: Official 3x3 fused L1 + D-SSIM + L2 (default) or legacy 11x11 edge-aware
+            if (cfg.loss_mode == IGS_LOSS_EDGE_AWARE) {
+                [enc setComputePipelineState:pso_loss_supertiles];
+                [enc setBuffer:buf_render_rgb offset:0 atIndex:0];
+                [enc setBuffer:target_buf offset:0 atIndex:1];
+                [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:2];
+                [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:3];
+                [enc setBuffer:buf_dL_dpixel offset:0 atIndex:4];
+                [enc setBuffer:buf_loss_accum offset:0 atIndex:5];
+                [enc setBuffer:nil offset:0 atIndex:6];
+                [enc setBuffer:nil offset:0 atIndex:7];
+                [enc setBuffer:nil offset:0 atIndex:8];
+            } else {
+                [enc setComputePipelineState:pso_official_loss_3x3];
+                [enc setBuffer:buf_render_rgb offset:0 atIndex:0];
+                [enc setBuffer:target_buf offset:0 atIndex:1];
+                [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:2];
+                [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:3];
+                [enc setBuffer:buf_dL_dpixel offset:0 atIndex:4];
+                [enc setBuffer:buf_loss_accum offset:0 atIndex:5];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(cam.tiles_x, cam.tiles_y, 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+            // Backward 2D (with AbsGS + maxT_hit tracking)
+            [enc setComputePipelineState:bwd_pso];
+            [enc setBuffer:buf_projected offset:0 atIndex:0];
+            [enc setBuffer:buf_vals_a offset:0 atIndex:1];
+            [enc setBuffer:buf_tile_ranges offset:0 atIndex:2];
+            [enc setBuffer:nil offset:0 atIndex:3];
+            [enc setBuffer:buf_final_T offset:0 atIndex:4];
+            [enc setBuffer:buf_n_contrib offset:0 atIndex:5];
+            [enc setBuffer:buf_dL_dpixel offset:0 atIndex:6];
+            [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:7];
+            [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:8];
+            [enc setBuffer:buf_grad2d offset:0 atIndex:9];
+            [enc setBuffer:buf_d_color_abs offset:0 atIndex:10];
+            [enc setBuffer:buf_abs_mean2d offset:0 atIndex:11];
+            [enc setBuffer:buf_cov2d_depth offset:0 atIndex:12];
+            [enc setBuffer:buf_freq_t_thresh offset:0 atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(cam.tiles_x * cam.tiles_y, 1, 1)
+                threadsPerThreadgroup:tg256];
+
+            // Frequency stats + 3x3x3 spatial probes (runs BEFORE kAccumulateViewBackward3D clears grad2d!)
+            if (op.collect_freq_stats != 0u && frame_idx < frame_st_maps.size() && frame_st_maps[frame_idx][pyr] != nil) {
+                uint64_t seed = 42ull ^ (uint64_t(iter_1based) * uint64_t(IGS_MAX_BATCH_VIEWS) + v);
+                uint32_t s_lo = uint32_t(seed);
+                uint32_t s_hi = uint32_t(seed >> 32u);
+                IGSFreqViewMeta vm{};
+                vm.r00 = cam.r00; vm.r01 = cam.r01; vm.r02 = cam.r02;
+                vm.r10 = cam.r10; vm.r11 = cam.r11; vm.r12 = cam.r12;
+                vm.r20 = cam.r20; vm.r21 = cam.r21; vm.r22 = cam.r22;
+                vm.fx = cam.fx; vm.fy = cam.fy; vm.cx = cam.cx; vm.cy = cam.cy;
+                vm.limx = 1.3f * cam.tan_fovx; vm.limy = 1.3f * cam.tan_fovy;
+                vm.grad_scale = float(cam.width * cam.height) / 3.0f;
+                vm.st_w = cam.width; vm.st_h = cam.height;
+                vm.seed0 = igs_pcg32_hash(s_lo);
+                vm.seed1 = igs_pcg32_hash(s_lo ^ 0x9E3779B9u ^ igs_pcg32_hash(s_hi));
+
+                [enc setComputePipelineState:pso_freq_stats_official];
+                [enc setBuffer:buf_gaussians offset:0 atIndex:0];
+                [enc setBuffer:buf_projected offset:0 atIndex:1];
+                [enc setBuffer:buf_cov2d_depth offset:0 atIndex:2];
+                [enc setBuffer:buf_grad2d offset:0 atIndex:3];
+                [enc setBuffer:frame_st_maps[frame_idx][pyr] offset:0 atIndex:4];
+                [enc setBuffer:buf_dL_dpixel offset:0 atIndex:5];
+                [enc setBuffer:buf_freq_stats offset:0 atIndex:6];
+                [enc setBuffer:buf_probe_count offset:0 atIndex:7];
+                [enc setBuffer:buf_probe_lossgrad offset:0 atIndex:8];
+                [enc setBuffer:buf_probe_slots offset:0 atIndex:9];
+                [enc setBytes:&vm length:sizeof(IGSFreqViewMeta) atIndex:10];
+                [enc setBytes:&op length:sizeof(IGSOfficialStepParams) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake((n_g + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
+            }
+
+            // Accumulate 2D->3D + SH-position + AbsGS stats & clear grad2d/d_color_abs/abs_mean2d
+            [enc setComputePipelineState:pso_accum_view_bwd3d];
+            [enc setBuffer:buf_gaussians offset:0 atIndex:0];
+            [enc setBuffer:buf_sh_quant offset:0 atIndex:1];
+            [enc setBuffer:buf_sh_scales offset:0 atIndex:2];
+            [enc setBuffer:buf_projected offset:0 atIndex:3];
+            [enc setBuffer:buf_cov2d_depth offset:0 atIndex:4];
+            [enc setBuffer:buf_grad2d offset:0 atIndex:5];
+            [enc setBuffer:buf_d_color_abs offset:0 atIndex:6];
+            [enc setBuffer:buf_abs_mean2d offset:0 atIndex:7];
+            [enc setBuffer:buf_batch_grad3d offset:0 atIndex:8];
+            [enc setBuffer:buf_batch_sh_grad offset:0 atIndex:9];
+            [enc setBuffer:buf_off_densify_stats offset:0 atIndex:10];
+            [enc setBuffer:buf_view_vis_bits offset:0 atIndex:11];
+            [enc setBuffer:buf_view_grad_nonzero offset:0 atIndex:12];
+            [enc setBuffer:buf_entropy_counts offset:0 atIndex:13];
+            [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:14];
+            [enc setBytes:&op length:sizeof(IGSOfficialStepParams) atIndex:15];
+            [enc setBytes:&v length:sizeof(uint32_t) atIndex:16];
+            [enc dispatchThreadgroups:MTLSizeMake((n_g + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
+        }
+
+        // 2. Official Sparse Adam (global-step bias correction + scale reg + opacity entropy + tail EMA)
+        [enc setComputePipelineState:pso_official_sparse_adam];
         [enc setBuffer:buf_gaussians offset:0 atIndex:0];
-        [enc setBuffer:buf_projected offset:0 atIndex:1];
-        [enc setBuffer:buf_tile_counts offset:0 atIndex:2];
-        [enc setBuffer:buf_grad2d offset:0 atIndex:3];
-        [enc setBuffer:buf_d_color_abs offset:0 atIndex:4];
-        [enc setBuffer:buf_densify_stats offset:0 atIndex:5];
-        [enc setBuffer:buf_active_bits offset:0 atIndex:6];
-        [enc setBuffer:buf_vis_ids offset:0 atIndex:7];
-        [enc setBuffer:buf_vis_blocks offset:0 atIndex:8];
-        [enc setBuffer:buf_vis_counters offset:0 atIndex:9];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:10];
-        [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake((padded_32 + 255u) / 256u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setBuffer:buf_adam_slots offset:0 atIndex:1];
+        [enc setBuffer:buf_batch_grad3d offset:0 atIndex:2];
+        [enc setBuffer:buf_view_vis_bits offset:0 atIndex:3];
+        [enc setBuffer:buf_view_grad_nonzero offset:0 atIndex:4];
+        [enc setBuffer:buf_entropy_counts offset:0 atIndex:5];
+        [enc setBuffer:buf_ema_residuals offset:0 atIndex:6];
+        [enc setBytes:&op length:sizeof(IGSOfficialStepParams) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((n_g + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
 
-        // 6b. Populate indirect dispatch args & atomically reset counters to 0 for next batched step
-        [enc setComputePipelineState:pso_finalize_vis];
-        [enc setBuffer:buf_vis_counters offset:0 atIndex:0];
-        [enc setBuffer:buf_vis_indirect offset:0 atIndex:1];
-        [enc setBuffer:buf_vis_sh_indirect offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-
-        // 6c. Indirect Visible-Only Fused 2D->3D Projection Backward + Per-Splat FP32 Sparse Adam
-        [enc setComputePipelineState:pso_fused_adam_vis];
-        [enc setBuffer:buf_gaussians offset:0 atIndex:0];
-        [enc setBuffer:buf_projected offset:0 atIndex:1];
-        [enc setBuffer:buf_grad2d offset:0 atIndex:2];
-        [enc setBuffer:buf_d_color_abs offset:0 atIndex:3];
-        [enc setBuffer:buf_adam_slots offset:0 atIndex:4];
-        [enc setBuffer:buf_densify_stats offset:0 atIndex:5];
-        [enc setBuffer:buf_active_bits offset:0 atIndex:6];
-        [enc setBuffer:buf_vis_ids offset:0 atIndex:7];
-        [enc setBuffer:buf_vis_indirect offset:0 atIndex:8];
-        [enc setBuffer:buf_sh_step_slots offset:0 atIndex:9];
-        [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:10];
-        [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:11];
-        [enc dispatchThreadgroupsWithIndirectBuffer:buf_vis_indirect
-                               indirectBufferOffset:0
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        // 6d. Indirect Active-Block-Only 32-Gaussian Block-INT8 (FP8 E5M3 + PCG32 SR) SH Update
-        if (sp.sh_degree > 0u) {
-            [enc setComputePipelineState:pso_update_vis_sh];
+        // 3. Official per-band RGB Adam SH AC update (shared v[band])
+        if (op.sh_degree > 0u) {
+            uint32_t num_blocks = (n_g + 31u) / 32u;
+            [enc setComputePipelineState:pso_update_official_sh];
             [enc setBuffer:buf_sh_quant offset:0 atIndex:0];
             [enc setBuffer:buf_sh_scales offset:0 atIndex:1];
-            [enc setBuffer:buf_vis_blocks offset:0 atIndex:2];
-            [enc setBuffer:buf_vis_sh_indirect offset:0 atIndex:3];
-            [enc setBuffer:buf_sh_step_slots offset:0 atIndex:4];
-            [enc setBytes:&sp length:sizeof(IGSTrainStepParams) atIndex:5];
-            [enc dispatchThreadgroupsWithIndirectBuffer:buf_vis_sh_indirect
-                                   indirectBufferOffset:0
-                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:buf_sh_adam_moments offset:0 atIndex:2];
+            [enc setBuffer:buf_batch_sh_grad offset:0 atIndex:3];
+            [enc setBuffer:buf_gaussians offset:0 atIndex:4];
+            [enc setBuffer:buf_view_vis_bits offset:0 atIndex:5];
+            [enc setBuffer:buf_view_grad_nonzero offset:0 atIndex:6];
+            [enc setBytes:&op length:sizeof(IGSOfficialStepParams) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((num_blocks + 7u) / 8u, 1, 1) threadsPerThreadgroup:tg256];
         }
     }
 
@@ -1078,8 +1408,8 @@ struct InstantGSEngine::Impl {
 
         for (uint32_t fidx : eval_list) {
             const auto& fr = dataset.frames[fidx];
-            const IGSCameraParams& cam = fr.pyramid_cams[2];
-            const auto& gt = fr.pyramid_rgb[2];
+            const IGSCameraParams& cam = fr.pyramid_cams[3];
+            const auto& gt = fr.pyramid_rgb[3];
             ensure_render_capacity(cam.width, cam.height, false);
 
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1124,8 +1454,8 @@ struct InstantGSEngine::Impl {
         ensure_projection_sort_capacity(pool_watermark);
 
         const auto& fr = dataset.frames[eval_list[0]];
-        const IGSCameraParams& cam = fr.pyramid_cams[2];
-        const auto& gt = fr.pyramid_rgb[2];
+        const IGSCameraParams& cam = fr.pyramid_cams[3];
+        const auto& gt = fr.pyramid_rgb[3];
         ensure_render_capacity(cam.width, cam.height, false);
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1149,64 +1479,72 @@ struct InstantGSEngine::Impl {
         return float((mse > 1e-12) ? (-10.0 * std::log10(mse)) : 100.0);
     }
 
-    void run_densify_and_fisher_prune(uint32_t iter_1based) {
-        if (pool_watermark == 0u) return;
+    void run_official_density_event(uint32_t iter_1based) {
+        if (pool_watermark == 0u || iter_1based >= schedule.steps.size()) return;
+        const auto& step = schedule.steps[iter_1based];
+        if (!step.scheduled) return;
 
-        float progress = float(iter_1based) / float(std::max(1u, cfg.total_iterations));
-        const bool in_flush_grace  = (last_opacity_flush_iter > 0u) && (iter_1based <= last_opacity_flush_iter + 180u);
-        const bool suppress_fisher = (progress < 0.16f || iter_1based < 160u || in_flush_grace);
+        const bool retain_struct  = (int32_t(iter_1based) < schedule.structure_stats_until_iter);
+        const bool retain_densify = (int32_t(iter_1based) < schedule.densify_stats_until_iter);
 
-        uint32_t zero = 0u;
-        std::memcpy(buf_free_count.contents, &zero, sizeof(uint32_t));
-        std::memcpy(buf_pool_watermark.contents, &pool_watermark, sizeof(uint32_t));
+        OfficialDensityState dst{};
+        dst.gaussians           = static_cast<IGSGaussian3D*>(buf_gaussians.contents);
+        dst.sh_quant            = static_cast<IGSSHQuantCoeffs*>(buf_sh_quant.contents);
+        dst.sh_scales           = static_cast<IGSSHScaleBlock*>(buf_sh_scales.contents);
+        dst.adam_slots          = static_cast<IGSAdamContinuousSlot*>(buf_adam_slots.contents);
+        dst.sh_adam_moments     = static_cast<IGSSHAdamBandMoments*>(buf_sh_adam_moments.contents);
+        dst.densify_stats       = static_cast<IGSOfficialDensifyStats*>(buf_off_densify_stats.contents);
+        dst.freq_stats          = buf_freq_stats ? static_cast<IGSOfficialFreqStats*>(buf_freq_stats.contents) : nullptr;
+        dst.probe_count         = buf_probe_count ? static_cast<IGSProbeCount*>(buf_probe_count.contents) : nullptr;
+        dst.probe_lossgrad      = buf_probe_lossgrad ? static_cast<float*>(buf_probe_lossgrad.contents) : nullptr;
+        dst.probe_slots         = buf_probe_slots ? static_cast<uint32_t*>(buf_probe_slots.contents) : nullptr;
+        dst.ema_residuals       = static_cast<float*>(buf_ema_residuals.contents);
+        dst.live                = pool_watermark;
+        dst.max_gaussians       = cfg.max_gaussians;
+        dst.moments_zeroed_step = moments_zeroed_step;
+        dst.has_probes          = (schedule.use_probes && buf_probe_count != nil);
 
-        IGSDensifyParams dcfg{};
-        // Suppress Fisher pruning during warmup and for 180 steps after any global opacity flush.
-        dcfg.fisher_prune_threshold   = suppress_fisher ? 0.0f : 0.0020f;
-        dcfg.min_opacity_threshold    = in_flush_grace ? 0.005f : 0.008f;
-        dcfg.grad2d_split_threshold   = (dataset.points3d.size() < 60000u) ? 0.00016f : 0.00020f;
-        dcfg.coherence_gate_threshold = 0.25f;
-        dcfg.split_scale_threshold    = 0.01f * std::max(0.5f, dataset.scene_extent);
-        dcfg.max_gaussians            = cfg.max_gaussians;
-        dcfg.random_seed              = iter_1based * 2654435761u;
-        dcfg.current_step             = iter_1based;
+        switch (step.kind) {
+            case OfficialDensityKind::Structure:
+            case OfficialDensityKind::StructureWithOptimizerPrune:
+                official_run_structure_densify_and_prune(
+                    dst, schedule.hp, dataset.scene_extent, iter_1based,
+                    step.optimizer_prune_fraction, retain_struct, retain_densify,
+                    step.decay == OfficialOpacityDecay::AfterStructureCap);
+                break;
+            case OfficialDensityKind::LongAxis:
+            case OfficialDensityKind::LongAxisWithOpacityGate:
+                official_run_long_axis_split_and_prune(
+                    dst, schedule.hp, dataset.scene_extent, iter_1based,
+                    step.kind == OfficialDensityKind::LongAxisWithOpacityGate,
+                    step.decay == OfficialOpacityDecay::DuringLongAxisRebind,
+                    retain_struct, retain_struct && dst.has_probes);
+                break;
+            case OfficialDensityKind::None:
+                if (step.decay == OfficialOpacityDecay::Standalone) {
+                    official_decay_opacity(dst, schedule.hp.opacity_reset_decay, true, iter_1based);
+                }
+                break;
+        }
 
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        const MTLSize tg256 = MTLSizeMake(256, 1, 1);
-        uint32_t snap = pool_watermark;
+        if (step.opacity_prune) {
+            official_run_opacity_prune(
+                dst, schedule.hp, dataset.scene_extent, iter_1based,
+                retain_struct, retain_struct && dst.has_probes);
+        }
 
-        [enc setComputePipelineState:pso_fisher_prune];
-        [enc setBuffer:buf_gaussians offset:0 atIndex:0];
-        [enc setBuffer:buf_densify_stats offset:0 atIndex:1];
-        [enc setBuffer:buf_adam_slots offset:0 atIndex:2];
-        [enc setBuffer:buf_sh_quant offset:0 atIndex:3];
-        [enc setBuffer:buf_free_slots offset:0 atIndex:4];
-        [enc setBuffer:buf_free_count offset:0 atIndex:5];
-        [enc setBytes:&dcfg length:sizeof(IGSDensifyParams) atIndex:6];
-        [enc setBytes:&snap length:sizeof(uint32_t) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake((snap + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
+        pool_watermark = std::min(dst.live, cfg.max_gaussians);
+        moments_zeroed_step = dst.moments_zeroed_step;
 
-        [enc setComputePipelineState:pso_split_clone];
-        [enc setBuffer:buf_gaussians offset:0 atIndex:0];
-        [enc setBuffer:buf_sh_quant offset:0 atIndex:1];
-        [enc setBuffer:buf_sh_scales offset:0 atIndex:2];
-        [enc setBuffer:buf_densify_stats offset:0 atIndex:3];
-        [enc setBuffer:buf_adam_slots offset:0 atIndex:4];
-        [enc setBuffer:buf_free_slots offset:0 atIndex:5];
-        [enc setBuffer:buf_free_count offset:0 atIndex:6];
-        [enc setBuffer:buf_pool_watermark offset:0 atIndex:7];
-        [enc setBytes:&dcfg length:sizeof(IGSDensifyParams) atIndex:8];
-        [enc setBytes:&snap length:sizeof(uint32_t) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake((snap + 255u) / 256u, 1, 1) threadsPerThreadgroup:tg256];
-
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-
-        uint32_t new_wm = 0u;
-        std::memcpy(&new_wm, buf_pool_watermark.contents, sizeof(uint32_t));
-        pool_watermark = std::min(new_wm, cfg.max_gaussians);
+        if (!retain_struct && buf_freq_stats != nil) {
+            release_structure_probe_buffers();
+        }
+        if (step.ema_after_density && schedule.hp.ema_decay > 0.0f) {
+            std::memset(buf_ema_residuals.contents, 0, buf_ema_residuals.length);
+            ema_active = true;
+            ema_steps = 0u;
+            ema_base_step = 0u;
+        }
         refresh_active_count();
     }
 
@@ -1222,14 +1560,14 @@ struct InstantGSEngine::Impl {
     void upload_dataset_frames_and_seed() {
         uint32_t max_w = 640u, max_h = 480u;
         for (const auto& fr : dataset.frames) {
-            max_w = std::max(max_w, fr.pyramid_cams[2].width);
-            max_h = std::max(max_h, fr.pyramid_cams[2].height);
+            max_w = std::max(max_w, fr.pyramid_cams[3].width);
+            max_h = std::max(max_h, fr.pyramid_cams[3].height);
         }
         allocate_pool_buffers(max_w, max_h, uint32_t(dataset.frames.size()));
 
         frame_target_bufs.resize(dataset.frames.size());
         for (size_t i = 0; i < dataset.frames.size(); ++i) {
-            for (int lv = 0; lv < 3; ++lv) {
+            for (int lv = 0; lv < 4; ++lv) {
                 const auto& rgb = dataset.frames[i].pyramid_rgb[size_t(lv)];
                 if (!rgb.empty()) {
                     frame_target_bufs[i][size_t(lv)] = [device newBufferWithBytes:rgb.data()
@@ -1239,14 +1577,15 @@ struct InstantGSEngine::Impl {
             }
         }
 
-        // Seed initial Gaussians from 30-bit Morton-sorted COLMAP SfM points
+        // Seed initial Gaussians from official 63-bit Morton-sorted COLMAP SfM points (opacity=0.2)
         auto* g_ptr = static_cast<IGSGaussian3D*>(buf_gaussians.contents);
         uint32_t count = 0u;
+        const float init_opa_logit = official_logit_clamped(IGS_PCD_INIT_OPACITY);
         for (const auto& pt : dataset.points3d) {
             if (count >= cfg.max_gaussians) break;
             IGSGaussian3D g{};
             g.px = pt.x; g.py = pt.y; g.pz = pt.z;
-            g.opacity_raw = -1.38629436f; // sigmoid = 0.20
+            g.opacity_raw = init_opa_logit;
             g.sx = pt.init_log_scale;
             g.sy = pt.init_log_scale;
             g.sz = pt.init_log_scale;
@@ -1260,66 +1599,93 @@ struct InstantGSEngine::Impl {
         }
         pool_watermark = count;
 
-        // Metal Sobel structure-tensor initial high-frequency edge point seeding:
-        // ONLY run on sparse captures (< 15,000 SfM/LiDAR points) so dense COLMAP reconstructions
-        // do not receive artificial sky/background plane curtains at nominal_depth!
-        if (cfg.sobel_edge_seeding &&
-            dataset.points3d.size() < 15000u &&
-            !dataset.train_indices.empty() &&
-            pool_watermark + 4096u < cfg.max_gaussians) {
-            uint32_t seed_budget_cap = std::min(cfg.max_gaussians, pool_watermark + 65536u);
-            std::memcpy(buf_pool_watermark.contents, &pool_watermark, sizeof(uint32_t));
-
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-            size_t view_stride = std::max<size_t>(1, dataset.train_indices.size() / 8);
-            float nominal_depth = std::max(0.8f, 0.65f * dataset.scene_extent);
-            float edge_thresh   = 0.35f;
-
-            for (size_t vi = 0; vi < dataset.train_indices.size(); vi += view_stride) {
-                uint32_t fidx = dataset.train_indices[vi];
-                const IGSCameraParams& cam = dataset.frames[fidx].pyramid_cams[1]; // 1/2x pyramid
-                id<MTLBuffer> img_buf = frame_target_bufs[fidx][1];
-                if (!img_buf) continue;
-
-                [enc setComputePipelineState:pso_sobel_seed];
-                [enc setBuffer:img_buf offset:0 atIndex:0];
-                [enc setBytes:&cam length:sizeof(IGSCameraParams) atIndex:1];
-                [enc setBytes:&nominal_depth length:sizeof(float) atIndex:2];
-                [enc setBytes:&edge_thresh length:sizeof(float) atIndex:3];
-                [enc setBytes:&seed_budget_cap length:sizeof(uint32_t) atIndex:4];
-                [enc setBuffer:buf_pool_watermark offset:0 atIndex:5];
-                [enc setBuffer:buf_gaussians offset:0 atIndex:6];
-
-                uint32_t gx = (cam.width / 4u + 15u) / 16u;
-                uint32_t gy = (cam.height / 4u + 15u) / 16u;
-                [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
-                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            }
-
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-
-            uint32_t seeded_wm = 0u;
-            std::memcpy(&seeded_wm, buf_pool_watermark.contents, sizeof(uint32_t));
-            pool_watermark = std::min(seeded_wm, seed_budget_cap);
+        // Official InstantGS 6-face bounding-box grid seeding (1,536 points, opacity=0.05, dc=0)
+        if (cfg.sample_bbox_faces && pool_watermark > 0u) {
+            pool_watermark = append_bbox_faces_cpu(g_ptr, pool_watermark, cfg.max_gaussians);
         }
 
-        current_iter  = 0u;
-        elapsed_sec   = 0.0f;
-        last_eval_psnr = 0.0f;
-        last_eval_ssim = 0.0f;
-        cur_pyr_level = 0u;
-        last_opacity_flush_iter = 0u;
-        mid_flush1_done = false;
-        mid_flush2_done = false;
+        // Compile official training schedule & pre-draw batches to know exact ST maps needed
+        schedule = compile_official_schedule(cfg, dataset.scene_extent, uint32_t(dataset.train_indices.size()));
+        float cbm = schedule.hp.compact_box_mult;
+        float ftt = schedule.hp.freq_transmittance_thresh;
+        std::memcpy(buf_compact_box_mult.contents, &cbm, sizeof(float));
+        std::memcpy(buf_freq_t_thresh.contents, &ftt, sizeof(float));
+
+        const bool need_freq = (schedule.structure_stats_until_iter >= 0);
+        allocate_structure_probe_buffers(need_freq, schedule.use_probes);
+
+        // Initial 63-bit Morton order across (SfM + bbox face) points
+        if (pool_watermark > 1u) {
+            std::vector<uint32_t> iota(pool_watermark);
+            std::iota(iota.begin(), iota.end(), 0u);
+            std::vector<uint32_t> empty_sh;
+            std::vector<uint8_t>  empty_reset;
+            std::vector<IGSGaussian3D> empty_extra;
+            OfficialDensityState dst{};
+            dst.gaussians       = static_cast<IGSGaussian3D*>(buf_gaussians.contents);
+            dst.sh_quant        = static_cast<IGSSHQuantCoeffs*>(buf_sh_quant.contents);
+            dst.sh_scales       = static_cast<IGSSHScaleBlock*>(buf_sh_scales.contents);
+            dst.adam_slots      = static_cast<IGSAdamContinuousSlot*>(buf_adam_slots.contents);
+            dst.sh_adam_moments = static_cast<IGSSHAdamBandMoments*>(buf_sh_adam_moments.contents);
+            dst.densify_stats   = static_cast<IGSOfficialDensifyStats*>(buf_off_densify_stats.contents);
+            dst.freq_stats      = buf_freq_stats ? static_cast<IGSOfficialFreqStats*>(buf_freq_stats.contents) : nullptr;
+            dst.probe_count     = buf_probe_count ? static_cast<IGSProbeCount*>(buf_probe_count.contents) : nullptr;
+            dst.probe_lossgrad  = buf_probe_lossgrad ? static_cast<float*>(buf_probe_lossgrad.contents) : nullptr;
+            dst.probe_slots     = buf_probe_slots ? static_cast<uint32_t*>(buf_probe_slots.contents) : nullptr;
+            dst.ema_residuals   = static_cast<float*>(buf_ema_residuals.contents);
+            dst.live            = pool_watermark;
+            dst.max_gaussians   = cfg.max_gaussians;
+            dst.has_probes      = schedule.use_probes;
+            official_morton_compact(dst, iota, empty_sh, empty_reset, empty_extra,
+                                    pool_watermark, 0u, false, true, need_freq, false);
+            pool_watermark = dst.live;
+        }
+
+        // Pre-draw deterministic multi-view camera batches across [1 .. total_iterations]
+        batch_sampler.reset(dataset.train_indices, 42u);
+        planned_batches.assign(size_t(cfg.total_iterations) + 1u, {});
+        st_needed.assign(dataset.frames.size(), {false, false, false, false});
+        for (uint32_t it = 1u; it <= cfg.total_iterations; ++it) {
+            uint32_t bs = (it < schedule.steps.size()) ? schedule.steps[it].batch_size : 1u;
+            planned_batches[it] = batch_sampler.next_batch(bs);
+            if (it < schedule.steps.size() && schedule.steps[it].collect_freq_stats) {
+                uint32_t lv = schedule.steps[it].pyr_level;
+                for (uint32_t fidx : planned_batches[it]) {
+                    if (fidx < st_needed.size()) st_needed[fidx][lv] = true;
+                }
+            }
+        }
+
+        // Precompute FP16 multiscale structure tensor maps ONLY for (frame, level) pairs used
+        structure_tensor_sec = 0.0;
+        frame_st_maps.assign(dataset.frames.size(), {nil, nil, nil, nil});
+        if (need_freq) {
+            auto st_t0 = std::chrono::steady_clock::now();
+            for (size_t fi = 0; fi < dataset.frames.size(); ++fi) {
+                for (uint32_t lv = 0u; lv < 4u; ++lv) {
+                    if (st_needed[fi][lv]) {
+                        frame_st_maps[fi][lv] = compute_structure_tensor_map(uint32_t(fi), lv);
+                    }
+                }
+            }
+            auto st_t1 = std::chrono::steady_clock::now();
+            structure_tensor_sec = std::chrono::duration<double>(st_t1 - st_t0).count();
+        }
+
+        current_iter        = 0u;
+        elapsed_sec         = 0.0f;
+        last_eval_psnr      = 0.0f;
+        last_eval_ssim      = 0.0f;
+        cur_pyr_level       = (schedule.steps.size() > 1u) ? schedule.steps[1].pyr_level : 3u;
+        moments_zeroed_step = 0u;
+        ema_active          = false;
+        ema_steps           = 0u;
+        ema_base_step       = 0u;
         auto_snapshot_taken = false;
         rng.seed(42u);
         epoch_deck.clear();
-        epoch_cursor  = 0u;
-        reset_active_tile_state(0u);
+        epoch_cursor        = 0u;
+        reset_active_tile_state(cur_pyr_level);
         refresh_active_count();
     }
 #endif
@@ -1362,6 +1728,10 @@ std::string InstantGSEngine::device_name() const {
     if (impl_->device) return std::string([[impl_->device name] UTF8String]);
 #endif
     return "CPU-Only";
+}
+
+double InstantGSEngine::structure_tensor_time_sec() const {
+    return impl_->structure_tensor_sec;
 }
 
 const std::string& InstantGSEngine::last_error() const {
@@ -1439,27 +1809,34 @@ bool InstantGSEngine::add_captured_frame_rgba8(
     if (!rgba8 || width == 0u || height == 0u) return false;
     ColmapFrame fr{};
     fr.image_name = "arkit_frame_" + std::to_string(impl_->dataset.frames.size());
-    fr.pyramid_cams[2] = cam;
-    fr.pyramid_cams[2].width   = width;
-    fr.pyramid_cams[2].height  = height;
-    fr.pyramid_cams[2].tiles_x = (width + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
-    fr.pyramid_cams[2].tiles_y = (height + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
-    fr.pyramid_cams[1] = scale_camera_pyramid(fr.pyramid_cams[2], 0.5f);
-    fr.pyramid_cams[0] = scale_camera_pyramid(fr.pyramid_cams[2], 0.25f);
+    fr.pyramid_cams[3] = cam;
+    fr.pyramid_cams[3].width   = width;
+    fr.pyramid_cams[3].height  = height;
+    fr.pyramid_cams[3].tiles_x = (width + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
+    fr.pyramid_cams[3].tiles_y = (height + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
+    fr.pyramid_cams[2] = scale_camera_pyramid(fr.pyramid_cams[3], 0.5f);
+    fr.pyramid_cams[1] = scale_camera_pyramid(fr.pyramid_cams[3], 0.25f);
+    fr.pyramid_cams[0] = scale_camera_pyramid(fr.pyramid_cams[3], 0.125f);
+    if (fr.pyramid_cams[0].width < 16u || fr.pyramid_cams[0].height < 16u) {
+        float up = std::max(16.0f / float(std::max(1u, width)), 16.0f / float(std::max(1u, height)));
+        fr.pyramid_cams[0] = scale_camera_pyramid(fr.pyramid_cams[3], std::min(1.0f, std::max(0.125f, up)));
+    }
 
-    fr.pyramid_rgb[2].resize(size_t(width) * height * 3u);
+    fr.pyramid_rgb[3].resize(size_t(width) * height * 3u);
     const float inv255 = 1.0f / 255.0f;
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* row = rgba8 + size_t(y) * bytes_per_row;
         for (uint32_t x = 0; x < width; ++x) {
             size_t dst = (size_t(y) * width + x) * 3u;
-            fr.pyramid_rgb[2][dst + 0u] = float(row[x * 4u + 0u]) * inv255;
-            fr.pyramid_rgb[2][dst + 1u] = float(row[x * 4u + 1u]) * inv255;
-            fr.pyramid_rgb[2][dst + 2u] = float(row[x * 4u + 2u]) * inv255;
+            fr.pyramid_rgb[3][dst + 0u] = float(row[x * 4u + 0u]) * inv255;
+            fr.pyramid_rgb[3][dst + 1u] = float(row[x * 4u + 1u]) * inv255;
+            fr.pyramid_rgb[3][dst + 2u] = float(row[x * 4u + 2u]) * inv255;
         }
     }
 
-    box_downsample_frame(fr.pyramid_rgb[2], width, height,
+    box_downsample_frame(fr.pyramid_rgb[3], width, height,
+                         fr.pyramid_cams[2].width, fr.pyramid_cams[2].height, fr.pyramid_rgb[2]);
+    box_downsample_frame(fr.pyramid_rgb[2], fr.pyramid_cams[2].width, fr.pyramid_cams[2].height,
                          fr.pyramid_cams[1].width, fr.pyramid_cams[1].height, fr.pyramid_rgb[1]);
     box_downsample_frame(fr.pyramid_rgb[1], fr.pyramid_cams[1].width, fr.pyramid_cams[1].height,
                          fr.pyramid_cams[0].width, fr.pyramid_cams[0].height, fr.pyramid_rgb[0]);
@@ -1482,9 +1859,9 @@ bool InstantGSEngine::finalize_capture() {
     }
     double cx = 0.0, cy = 0.0, cz = 0.0;
     for (const auto& f : impl_->dataset.frames) {
-        cx += f.pyramid_cams[2].cam_x;
-        cy += f.pyramid_cams[2].cam_y;
-        cz += f.pyramid_cams[2].cam_z;
+        cx += f.pyramid_cams[3].cam_x;
+        cy += f.pyramid_cams[3].cam_y;
+        cz += f.pyramid_cams[3].cam_z;
     }
     double inv = 1.0 / double(impl_->dataset.frames.size());
     impl_->dataset.scene_center[0] = float(cx * inv);
@@ -1493,13 +1870,13 @@ bool InstantGSEngine::finalize_capture() {
 
     float max_r = 1.0f;
     for (const auto& f : impl_->dataset.frames) {
-        float dx = f.pyramid_cams[2].cam_x - impl_->dataset.scene_center[0];
-        float dy = f.pyramid_cams[2].cam_y - impl_->dataset.scene_center[1];
-        float dz = f.pyramid_cams[2].cam_z - impl_->dataset.scene_center[2];
+        float dx = f.pyramid_cams[3].cam_x - impl_->dataset.scene_center[0];
+        float dy = f.pyramid_cams[3].cam_y - impl_->dataset.scene_center[1];
+        float dz = f.pyramid_cams[3].cam_z - impl_->dataset.scene_center[2];
         max_r = std::max(max_r, std::sqrt(dx * dx + dy * dy + dz * dz));
     }
-    impl_->dataset.scene_extent = 1.2f * max_r;
-    sort_points_morton3d(impl_->dataset.points3d);
+    impl_->dataset.scene_extent = 1.1f * max_r;
+    sort_points_morton63(impl_->dataset.points3d);
 #if defined(__APPLE__)
     impl_->upload_dataset_frames_and_seed();
     return true;
@@ -1516,49 +1893,37 @@ bool InstantGSEngine::train_steps(uint32_t num_steps) {
     }
 
     uint32_t remaining = num_steps;
-    // Multi-step MTLCommandBuffer batching: up to 20 steps per command buffer (0 CPU readbacks!)
-    const uint32_t batch_sz = std::clamp(impl_->cfg.batch_steps, 1u, 20u);
-    const uint32_t densify_stop = uint32_t(0.75f * float(impl_->cfg.total_iterations));
-    const auto is_densify_iter = [&](uint32_t it) -> bool {
-        return (it >= 80u) && (it <= densify_stop) && (((it - 80u) % 60u) == 0u);
-    };
-    const uint32_t flush1_iter = (impl_->cfg.total_iterations >= 1200u)
-        ? uint32_t(0.42f * float(impl_->cfg.total_iterations))
-        : 0u;
-    const uint32_t flush2_iter = (impl_->cfg.total_iterations >= 2400u)
-        ? uint32_t(0.62f * float(impl_->cfg.total_iterations))
-        : 0u;
-    const auto is_flush1_iter = [&](uint32_t it) -> bool {
-        return (flush1_iter > 0u) && (!impl_->mid_flush1_done) && (it == flush1_iter);
-    };
-    const auto is_flush2_iter = [&](uint32_t it) -> bool {
-        return (flush2_iter > 0u) && (!impl_->mid_flush2_done) && (it == flush2_iter);
-    };
+    const uint32_t batch_sz = std::clamp(impl_->cfg.batch_steps, 1u, 4u);
     const auto is_snapshot_iter = [&](uint32_t it) -> bool {
         return (!impl_->auto_snapshot_taken) &&
                (impl_->split_snapshot_step > 0u) &&
                (it == impl_->split_snapshot_step);
     };
+    const auto is_scheduled_iter = [&](uint32_t it) -> bool {
+        return it < impl_->schedule.steps.size() &&
+               (impl_->schedule.steps[it].scheduled ||
+                impl_->schedule.steps[it].ema_after_adam ||
+                impl_->schedule.steps[it].ema_after_density);
+    };
 
     while (remaining > 0u) {
         auto batch_t0 = std::chrono::steady_clock::now();
-
-        // Flush pyramid level transition safely between waitUntilCompleted command buffers!
-        uint32_t next_pyr = impl_->pyramid_level_for_iter(impl_->current_iter + 1u);
-        if (next_pyr != impl_->cur_pyr_level) {
-            impl_->reset_active_tile_state(next_pyr);
-        }
+        uint32_t first_it = impl_->current_iter + 1u;
+        uint32_t next_pyr = impl_->pyramid_level_for_iter(first_it);
 
         uint32_t chunk = std::min(remaining, batch_sz);
-        // Stop chunk cleanly at pyramid transitions, mid-full-res flushes, densify/prune, snapshot, or max_steps
         for (uint32_t s = 1u; s <= chunk; ++s) {
             uint32_t it = impl_->current_iter + s;
             if (s > 1u && impl_->pyramid_level_for_iter(it) != next_pyr) {
                 chunk = s - 1u;
                 break;
             }
-            if (is_flush1_iter(it) || is_flush2_iter(it) || is_densify_iter(it) ||
-                is_snapshot_iter(it) || it == impl_->cfg.total_iterations) {
+            if (impl_->ema_active) {
+                // Keep EMA step weight exact per iteration
+                chunk = 1u;
+                break;
+            }
+            if (is_scheduled_iter(it) || is_snapshot_iter(it) || it == impl_->cfg.total_iterations) {
                 chunk = s;
                 break;
             }
@@ -1567,11 +1932,14 @@ bool InstantGSEngine::train_steps(uint32_t num_steps) {
         float zero_f = 0.0f;
         std::memcpy(impl_->buf_loss_accum.contents, &zero_f, sizeof(float));
 
-        // Encode `chunk` (up to 20) complete training steps in ONE single MTLCommandBuffer!
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        float views_sum = 0.0f;
         for (uint32_t s = 0u; s < chunk; ++s) {
-            impl_->encode_one_training_step(enc, impl_->current_iter + s + 1u);
+            uint32_t it = impl_->current_iter + s + 1u;
+            uint32_t B = (it < impl_->planned_batches.size()) ? uint32_t(impl_->planned_batches[it].size()) : 1u;
+            views_sum += float(std::max(1u, B));
+            impl_->encode_one_training_step(enc, it);
         }
         [enc endEncoding];
         [cb commit];
@@ -1579,20 +1947,41 @@ bool InstantGSEngine::train_steps(uint32_t num_steps) {
 
         float loss_sum = 0.0f;
         std::memcpy(&loss_sum, impl_->buf_loss_accum.contents, sizeof(float));
-        impl_->last_loss = loss_sum / float(chunk);
+        impl_->last_loss = loss_sum / std::max(1.0f, views_sum);
         impl_->current_iter += chunk;
         remaining -= chunk;
 
-        if (is_flush1_iter(impl_->current_iter)) {
-            impl_->mid_flush1_done = true;
-            impl_->flush_fullres_floaters(-2.94443898f); // sigmoid <= 0.05
+        if (impl_->ema_active) {
+            impl_->ema_steps += chunk;
+            if (impl_->ema_steps - impl_->ema_base_step >= 200u) {
+                float w = std::pow(impl_->schedule.hp.ema_decay, float(impl_->ema_steps - impl_->ema_base_step));
+                auto* er = static_cast<float*>(impl_->buf_ema_residuals.contents);
+                for (size_t k = 0; k < size_t(impl_->pool_watermark) * 4u; ++k) er[k] *= w;
+                impl_->ema_base_step = impl_->ema_steps;
+            }
         }
-        if (is_flush2_iter(impl_->current_iter)) {
-            impl_->mid_flush2_done = true;
-            impl_->flush_fullres_floaters(-2.94443898f); // sigmoid <= 0.05
+
+        if (impl_->current_iter < impl_->schedule.steps.size()) {
+            const auto& cst = impl_->schedule.steps[impl_->current_iter];
+            if (cst.scheduled) {
+                impl_->run_official_density_event(impl_->current_iter);
+            } else if (cst.ema_after_adam && impl_->schedule.hp.ema_decay > 0.0f) {
+                std::memset(impl_->buf_ema_residuals.contents, 0, impl_->buf_ema_residuals.length);
+                impl_->ema_active = true;
+                impl_->ema_steps = 0u;
+                impl_->ema_base_step = 0u;
+            }
         }
-        if (is_densify_iter(impl_->current_iter)) {
-            impl_->run_densify_and_fisher_prune(impl_->current_iter);
+
+        // Commit tail EMA at end of training
+        if (impl_->current_iter >= impl_->cfg.total_iterations && impl_->ema_active) {
+            official_commit_tail_ema(
+                static_cast<IGSGaussian3D*>(impl_->buf_gaussians.contents),
+                static_cast<float*>(impl_->buf_ema_residuals.contents),
+                impl_->pool_watermark,
+                impl_->schedule.hp.ema_decay,
+                impl_->ema_steps - impl_->ema_base_step);
+            impl_->ema_active = false;
         }
 
         auto batch_t1 = std::chrono::steady_clock::now();
@@ -1621,7 +2010,7 @@ bool InstantGSEngine::train_to_completion(const std::string& record_demo_mp4) {
 
     if (!record_demo_mp4.empty() && !impl_->dataset.frames.empty()) {
         std::vector<IGSCameraParams> anchors;
-        for (const auto& f : impl_->dataset.frames) anchors.push_back(f.pyramid_cams[2]);
+        for (const auto& f : impl_->dataset.frames) anchors.push_back(f.pyramid_cams[3]);
         uint32_t rw = std::min<uint32_t>(1280u, anchors[0].width);
         uint32_t rh = std::min<uint32_t>(720u, anchors[0].height);
         rw = (rw + 1u) & ~1u;
@@ -1984,7 +2373,7 @@ bool InstantGSEngine::render_holdout_rgba8(
         return false;
     }
     const auto& frame = impl_->dataset.frames[eval_list[eval_ordinal]];
-    out_cam = frame.pyramid_cams[2];
+    out_cam = frame.pyramid_cams[3];
     out_rgba8.resize(size_t(out_cam.width) * out_cam.height * 4u);
     if (compare_split && impl_->comp_stats.has_snapshot) {
         return render_comparison_rgba8(
@@ -2027,12 +2416,16 @@ bool InstantGSEngine::run_ab_benchmark_json(
     std::vector<uint8_t> snap_s(impl_->buf_sh_scales.length);
     std::vector<uint8_t> snap_adam(impl_->buf_adam_slots.length);
     std::vector<uint8_t> snap_dens(impl_->buf_densify_stats.length);
+    std::vector<uint8_t> snap_sh_adam(impl_->buf_sh_adam_moments.length);
+    std::vector<uint8_t> snap_off_dens(impl_->buf_off_densify_stats.length);
 
-    std::memcpy(snap_g.data(),    impl_->buf_gaussians.contents,     snap_g.size());
-    std::memcpy(snap_q.data(),    impl_->buf_sh_quant.contents,      snap_q.size());
-    std::memcpy(snap_s.data(),    impl_->buf_sh_scales.contents,     snap_s.size());
-    std::memcpy(snap_adam.data(), impl_->buf_adam_slots.contents,    snap_adam.size());
-    std::memcpy(snap_dens.data(), impl_->buf_densify_stats.contents, snap_dens.size());
+    std::memcpy(snap_g.data(),        impl_->buf_gaussians.contents,         snap_g.size());
+    std::memcpy(snap_q.data(),        impl_->buf_sh_quant.contents,          snap_q.size());
+    std::memcpy(snap_s.data(),        impl_->buf_sh_scales.contents,         snap_s.size());
+    std::memcpy(snap_adam.data(),     impl_->buf_adam_slots.contents,        snap_adam.size());
+    std::memcpy(snap_dens.data(),     impl_->buf_densify_stats.contents,     snap_dens.size());
+    std::memcpy(snap_sh_adam.data(),  impl_->buf_sh_adam_moments.contents,   snap_sh_adam.size());
+    std::memcpy(snap_off_dens.data(), impl_->buf_off_densify_stats.contents, snap_off_dens.size());
     const uint32_t init_wm = impl_->pool_watermark;
 
     const std::array<IGSBackwardBackend, 3> backends = {
@@ -2047,24 +2440,34 @@ bool InstantGSEngine::run_ab_benchmark_json(
     impl_->cfg.total_iterations = std::max(1500u, warmup_steps + bench_steps + 100u);
 
     for (IGSBackwardBackend b : backends) {
-        std::memcpy(impl_->buf_gaussians.contents,     snap_g.data(),    snap_g.size());
-        std::memcpy(impl_->buf_sh_quant.contents,      snap_q.data(),    snap_q.size());
-        std::memcpy(impl_->buf_sh_scales.contents,     snap_s.data(),    snap_s.size());
-        std::memcpy(impl_->buf_adam_slots.contents,    snap_adam.data(), snap_adam.size());
-        std::memcpy(impl_->buf_densify_stats.contents, snap_dens.data(), snap_dens.size());
-        std::memset(impl_->buf_grad2d.contents,        0,                impl_->buf_grad2d.length);
-        std::memset(impl_->buf_d_color_abs.contents,   0,                impl_->buf_d_color_abs.length);
+        std::memcpy(impl_->buf_gaussians.contents,         snap_g.data(),        snap_g.size());
+        std::memcpy(impl_->buf_sh_quant.contents,          snap_q.data(),        snap_q.size());
+        std::memcpy(impl_->buf_sh_scales.contents,         snap_s.data(),        snap_s.size());
+        std::memcpy(impl_->buf_adam_slots.contents,        snap_adam.data(),     snap_adam.size());
+        std::memcpy(impl_->buf_densify_stats.contents,     snap_dens.data(),     snap_dens.size());
+        std::memcpy(impl_->buf_sh_adam_moments.contents,   snap_sh_adam.data(),  snap_sh_adam.size());
+        std::memcpy(impl_->buf_off_densify_stats.contents, snap_off_dens.data(), snap_off_dens.size());
+        std::memset(impl_->buf_grad2d.contents,            0,                    impl_->buf_grad2d.length);
+        std::memset(impl_->buf_d_color_abs.contents,       0,                    impl_->buf_d_color_abs.length);
+        std::memset(impl_->buf_abs_mean2d.contents,        0,                    impl_->buf_abs_mean2d.length);
+        std::memset(impl_->buf_batch_grad3d.contents,      0,                    impl_->buf_batch_grad3d.length);
+        std::memset(impl_->buf_batch_sh_grad.contents,     0,                    impl_->buf_batch_sh_grad.length);
+        std::memset(impl_->buf_ema_residuals.contents,     0,                    impl_->buf_ema_residuals.length);
+        if (impl_->buf_freq_stats)     std::memset(impl_->buf_freq_stats.contents,     0, impl_->buf_freq_stats.length);
+        if (impl_->buf_probe_count)    std::memset(impl_->buf_probe_count.contents,    0, impl_->buf_probe_count.length);
+        if (impl_->buf_probe_lossgrad) std::memset(impl_->buf_probe_lossgrad.contents, 0, impl_->buf_probe_lossgrad.length);
 
         impl_->pool_watermark = init_wm;
         impl_->current_iter   = 0u;
-        impl_->cur_pyr_level  = 2u;
-        impl_->last_opacity_flush_iter = 0u;
-        impl_->mid_flush1_done = false;
-        impl_->mid_flush2_done = false;
+        impl_->cur_pyr_level  = 3u;
+        impl_->moments_zeroed_step = 0u;
+        impl_->ema_active     = false;
+        impl_->ema_steps      = 0u;
+        impl_->ema_base_step  = 0u;
         impl_->rng.seed(42u);
         impl_->epoch_deck.clear();
         impl_->epoch_cursor   = 0u;
-        impl_->reset_active_tile_state(2u);
+        impl_->reset_active_tile_state(3u);
         impl_->cfg.backend    = b;
 
         // Warmup at true full resolution (pyr 2) active-tile steady state
@@ -2206,7 +2609,7 @@ IGSEngineStatsC InstantGSEngine::get_stats() const {
 
 bool InstantGSEngine::get_default_camera(IGSCameraParams& out_cam) const {
     if (!impl_->dataset.frames.empty()) {
-        out_cam = impl_->dataset.frames[0].pyramid_cams[2];
+        out_cam = impl_->dataset.frames[0].pyramid_cams[3];
         return true;
     }
     if (impl_->pool_watermark > 0u || impl_->comp_pool_watermark > 0u) {
@@ -2222,7 +2625,7 @@ bool InstantGSEngine::get_default_camera(IGSCameraParams& out_cam) const {
         out_cam.fx = 1000.0f; out_cam.fy = 1000.0f;
         out_cam.cx = 639.5f;  out_cam.cy = 359.5f;
         out_cam.tan_fovx = 0.64f; out_cam.tan_fovy = 0.36f;
-        out_cam.z_near = 0.3f; out_cam.z_far = 2000.0f;
+        out_cam.z_near = IGS_NEAR_PLANE; out_cam.z_far = 2000.0f;
         out_cam.tiles_x = 80u; out_cam.tiles_y = 45u;
         return true;
     }
@@ -2243,15 +2646,15 @@ extern "C" {
 IGSEngineConfigC igs_default_config(void) {
     IGSEngineConfigC c{};
     c.max_gaussians      = 500000u;
-    c.total_iterations   = 1500u;
-    c.batch_steps        = 20u;
+    c.total_iterations   = 1000u;
+    c.batch_steps        = 4u;
     c.backend            = uint32_t(IGS_BACKEND_SIMD_BUTTERFLY);
     c.loss_mode          = 0u;
     c.bg_mode            = 0u;
-    c.active_tiles_ratio = 0.70f;
+    c.active_tiles_ratio = 1.0f;
     c.max_image_dim      = 1600;
     c.eval_split         = false;
-    c.sobel_edge_seeding = true;
+    c.sample_bbox_faces  = true;
     return c;
 }
 
@@ -2267,7 +2670,7 @@ IGSEngineHandle igs_engine_create(const IGSEngineConfigC* cfg_c, const char* met
         cfg.active_tiles_ratio = cfg_c->active_tiles_ratio;
         cfg.max_image_dim      = cfg_c->max_image_dim;
         cfg.eval_split         = cfg_c->eval_split;
-        cfg.sobel_edge_seeding = cfg_c->sobel_edge_seeding;
+        cfg.sample_bbox_faces  = cfg_c->sample_bbox_faces;
     }
     auto* box = new IGSEngineOpaque();
     if (!box->cpp.initialize(cfg, metallib_path ? std::string(metallib_path) : std::string())) {

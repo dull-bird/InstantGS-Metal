@@ -70,6 +70,9 @@ kernel void kBackwardSimdgroupMatrix(
     constant IGSTrainStepParams&       params            [[buffer(8)]],
     device atomic_float*               out_grad2d_floats [[buffer(9)]],
     device atomic_float*               out_d_color_abs   [[buffer(10)]],
+    device atomic_float*               out_abs_mean2d    [[buffer(11)]],
+    device IGSCov2DDepth*              out_cov2d_depth   [[buffer(12)]],
+    constant float*                    freq_t_thresh_ptr [[buffer(13)]],
     uint32_t                           tg_linear         [[threadgroup_position_in_grid]],
     uint32_t                           tid               [[thread_index_in_threadgroup]],
     uint32_t                           sg_id             [[simdgroup_index_in_threadgroup]],
@@ -216,6 +219,8 @@ kernel void kBackwardSimdgroupMatrix(
             float gamma_reg[8]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             float w_reg[8]         = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             float far_gamma_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float abs_x_reg[8]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float abs_y_reg[8]     = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             bool  any_hit_in_8     = false;
 
             if (inside) {
@@ -229,9 +234,9 @@ kernel void kBackwardSimdgroupMatrix(
                     float dy = float(py) - s.mean_y;
                     float power = -0.5f * (s.conic_a * dx * dx + 2.0f * s.conic_b * dx * dy + s.conic_c * dy * dy);
                     if (power > 0.0f) continue;
-                    if (power < -5.55f) continue;
+                    if (power < IGS_MIN_POWER_CUTOFF) continue;
 
-                    float g_val = exp2(max(power, -12.0f) * 1.4426950408889634f);
+                    float g_val = exp2(max(power, -12.0f) * IGS_LOG2_E);
                     float alpha_raw = s.opacity * g_val;
                     float alpha = min(IGS_MAX_ALPHA, alpha_raw);
                     if (alpha < IGS_MIN_ALPHA) continue;
@@ -247,6 +252,13 @@ kernel void kBackwardSimdgroupMatrix(
 
                     w_reg[lg] = T_prev * alpha;
                     float gamma = (alpha_raw <= IGS_MAX_ALPHA) ? (dL_dalpha * alpha) : 0.0f;
+                    if (out_abs_mean2d != nullptr) {
+                        abs_x_reg[lg] = fabs(gamma * (s.conic_a * dx + s.conic_b * dy));
+                        abs_y_reg[lg] = fabs(gamma * (s.conic_b * dx + s.conic_c * dy));
+                    }
+                    if (out_cov2d_depth != nullptr && freq_t_thresh_ptr != nullptr && T_prev > freq_t_thresh_ptr[0]) {
+                        out_cov2d_depth[tg_gids[gi]].maxT_hit = 1.0f;
+                    }
                     if (tg_far[gi] == 0u) {
                         gamma_reg[lg] = gamma;
                     } else {
@@ -258,6 +270,17 @@ kernel void kBackwardSimdgroupMatrix(
             // Per-simdgroup & per-8-pixel-quadrant ballot skip: simdgroups with zero active pixels
             // in this 8-splat sub-batch skip ALL tg_scratch stores, simdgroup_loads & MMAs!
             uint32_t sg_hit_mask = uint32_t(simd_vote::vote_t(simd_ballot(any_hit_in_8)));
+            if (out_abs_mean2d != nullptr && sg_hit_mask != 0u) {
+                for (uint32_t lg = 0u; lg < sub_cnt; ++lg) {
+                    float sax = simd_sum(abs_x_reg[lg]);
+                    float say = simd_sum(abs_y_reg[lg]);
+                    if (lane == 0u && (sax > 0.0f || say > 0.0f)) {
+                        uint32_t ab = tg_gids[g_base + lg] * 2u;
+                        atomic_fetch_add_explicit(&out_abs_mean2d[ab + 0u], sax, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&out_abs_mean2d[ab + 1u], say, memory_order_relaxed);
+                    }
+                }
+            }
             if (sg_hit_mask != 0u) {
                 simdgroup_matrix<float, 8, 8> matA;
                 for (uint32_t m = 0u; m < 4u; ++m) {
@@ -448,6 +471,9 @@ kernel void kBackwardSimdButterfly(
     constant IGSTrainStepParams&       params            [[buffer(8)]],
     device atomic_float*               out_grad2d_floats [[buffer(9)]],
     device atomic_float*               out_d_color_abs   [[buffer(10)]],
+    device atomic_float*               out_abs_mean2d    [[buffer(11)]],
+    device IGSCov2DDepth*              out_cov2d_depth   [[buffer(12)]],
+    constant float*                    freq_t_thresh_ptr [[buffer(13)]],
     uint32_t                           tg_linear         [[threadgroup_position_in_grid]],
     uint32_t                           tid               [[thread_index_in_threadgroup]],
     uint32_t                           sg_id             [[simdgroup_index_in_threadgroup]],
@@ -480,10 +506,12 @@ kernel void kBackwardSimdButterfly(
         s_accum = T_cur * dot(L_pix, float3(params.bg_r, params.bg_g, params.bg_b));
     }
     float lum = (L_pix.x + L_pix.y + L_pix.z) * (1.0f / 3.0f);
+    const float freq_t_thresh = (freq_t_thresh_ptr != nullptr) ? freq_t_thresh_ptr[0] : 0.9f;
 
     threadgroup IGSProjectedGaussian tg_splats[32];
     threadgroup uint32_t             tg_gids[32];
-    threadgroup float                tg_sg_red[8][13];
+    threadgroup float                tg_sg_red[8][15];
+    threadgroup uint32_t             tg_sg_maxT[8];
 
     uint32_t sg_max_c = simd_max(inside ? last_c : range.start);
     if (lane == 0u) {
@@ -510,15 +538,17 @@ kernel void kBackwardSimdButterfly(
             IGSProjectedGaussian s = tg_splats[gi];
 
             bool active = false;
+            bool maxT_hit = false;
             float d_mx = 0.0f, d_my = 0.0f, d_ca = 0.0f, d_cb = 0.0f, d_cc = 0.0f, d_opa = 0.0f;
             float d_cr = 0.0f, d_cg = 0.0f, d_cb_col = 0.0f, vis_w = 0.0f, dip_x = 0.0f, dip_y = 0.0f, c_abs = 0.0f;
+            float abs_mx = 0.0f, abs_my = 0.0f;
 
             if (inside && list_idx < last_c) {
                 float dx = float(px) - s.mean_x;
                 float dy = float(py) - s.mean_y;
                 float power = -0.5f * (s.conic_a * dx * dx + 2.0f * s.conic_b * dx * dy + s.conic_c * dy * dy);
-                if (power <= 0.0f && power >= -5.55f) {
-                    float g_val = exp2(max(power, -12.0f) * 1.4426950408889634f);
+                if (power <= 0.0f && power >= IGS_MIN_POWER_CUTOFF) {
+                    float g_val = exp2(max(power, -12.0f) * IGS_LOG2_E);
                     float alpha_raw = s.opacity * g_val;
                     float alpha = min(IGS_MAX_ALPHA, alpha_raw);
                     if (alpha >= IGS_MIN_ALPHA) {
@@ -526,6 +556,7 @@ kernel void kBackwardSimdButterfly(
                         float inv_one_minus = 1.0f / (1.0f - alpha);
                         float T_prev = T_cur * inv_one_minus;
                         T_cur = T_prev;
+                        if (T_prev > freq_t_thresh) maxT_hit = true;
 
                         float L_dot_c = dot(L_pix, float3(s.color_r, s.color_g, s.color_b));
                         float dL_dalpha = T_prev * L_dot_c - s_accum * inv_one_minus;
@@ -536,6 +567,8 @@ kernel void kBackwardSimdButterfly(
                         d_opa    = (alpha_raw <= IGS_MAX_ALPHA) ? (dL_dalpha * g_val) : 0.0f;
                         d_mx     = gamma * (s.conic_a * dx + s.conic_b * dy);
                         d_my     = gamma * (s.conic_b * dx + s.conic_c * dy);
+                        abs_mx   = fabs(d_mx);
+                        abs_my   = fabs(d_my);
                         d_ca     = -0.5f * gamma * dx * dx;
                         d_cb     = -gamma * dx * dy;
                         d_cc     = -0.5f * gamma * dy * dy;
@@ -550,8 +583,8 @@ kernel void kBackwardSimdButterfly(
                 }
             }
 
-            // Simdgroup ballot skip: if zero of the 32 lanes hit this Gaussian, skip all 13 butterfly trees!
             uint32_t ballot_mask = uint32_t(simd_vote::vote_t(simd_ballot(active)));
+            uint32_t maxT_mask = (out_cov2d_depth != nullptr) ? uint32_t(simd_vote::vote_t(simd_ballot(maxT_hit))) : 0u;
             if (ballot_mask != 0u) {
                 d_mx     = igs_butterfly_sum32(d_mx);
                 d_my     = igs_butterfly_sum32(d_my);
@@ -566,6 +599,10 @@ kernel void kBackwardSimdButterfly(
                 dip_x    = igs_butterfly_sum32(dip_x);
                 dip_y    = igs_butterfly_sum32(dip_y);
                 c_abs    = igs_butterfly_sum32(c_abs);
+                if (out_abs_mean2d != nullptr) {
+                    abs_mx = igs_butterfly_sum32(abs_mx);
+                    abs_my = igs_butterfly_sum32(abs_my);
+                }
 
                 if (lane == 0u) {
                     tg_sg_red[sg_id][0]  = d_mx;
@@ -581,22 +618,36 @@ kernel void kBackwardSimdButterfly(
                     tg_sg_red[sg_id][10] = dip_x;
                     tg_sg_red[sg_id][11] = dip_y;
                     tg_sg_red[sg_id][12] = c_abs;
+                    tg_sg_red[sg_id][13] = abs_mx;
+                    tg_sg_red[sg_id][14] = abs_my;
+                    tg_sg_maxT[sg_id]    = (maxT_mask != 0u) ? 1u : 0u;
                 }
             } else if (lane == 0u) {
-                for (uint32_t k = 0u; k < 13u; ++k) tg_sg_red[sg_id][k] = 0.0f;
+                for (uint32_t k = 0u; k < 15u; ++k) tg_sg_red[sg_id][k] = 0.0f;
+                tg_sg_maxT[sg_id] = 0u;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (tid == 0u) {
-                float tot[13] = {};
+                float tot[15] = {};
+                uint32_t any_maxT = 0u;
                 for (uint32_t s_i = 0u; s_i < 8u; ++s_i) {
-                    for (uint32_t k = 0u; k < 13u; ++k) tot[k] += tg_sg_red[s_i][k];
+                    for (uint32_t k = 0u; k < 15u; ++k) tot[k] += tg_sg_red[s_i][k];
+                    any_maxT |= tg_sg_maxT[s_i];
                 }
                 if (tot[9] > 0.0f) {
+                    uint32_t gid = tg_gids[gi];
                     igs_atomic_add_grad2d(
-                        out_grad2d_floats, out_d_color_abs, tg_gids[gi],
+                        out_grad2d_floats, out_d_color_abs, gid,
                         tot[0], tot[1], tot[2], tot[3], tot[4], tot[5],
                         tot[6], tot[7], tot[8], tot[9], tot[10], tot[11], tot[12]);
+                    if (out_abs_mean2d != nullptr && (tot[13] > 0.0f || tot[14] > 0.0f)) {
+                        atomic_fetch_add_explicit(&out_abs_mean2d[gid * 2u + 0u], tot[13], memory_order_relaxed);
+                        atomic_fetch_add_explicit(&out_abs_mean2d[gid * 2u + 1u], tot[14], memory_order_relaxed);
+                    }
+                    if (out_cov2d_depth != nullptr && any_maxT != 0u) {
+                        out_cov2d_depth[gid].maxT_hit = 1.0f;
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -622,6 +673,9 @@ kernel void kBackwardNaiveAtomic(
     constant IGSTrainStepParams&       params            [[buffer(8)]],
     device atomic_float*               out_grad2d_floats [[buffer(9)]],
     device atomic_float*               out_d_color_abs   [[buffer(10)]],
+    device atomic_float*               out_abs_mean2d    [[buffer(11)]],
+    device IGSCov2DDepth*              out_cov2d_depth   [[buffer(12)]],
+    constant float*                    freq_t_thresh_ptr [[buffer(13)]],
     uint32_t                           tg_linear         [[threadgroup_position_in_grid]],
     uint32_t                           tid               [[thread_index_in_threadgroup]])
 {
@@ -645,6 +699,7 @@ kernel void kBackwardNaiveAtomic(
                              dL_dpixel[pidx * 3u + 2u]);
     float    s_accum = T_cur * dot(L_pix, float3(params.bg_r, params.bg_g, params.bg_b));
     float    lum     = (L_pix.x + L_pix.y + L_pix.z) * (1.0f / 3.0f);
+    const float freq_t_thresh = (freq_t_thresh_ptr != nullptr) ? freq_t_thresh_ptr[0] : 0.9f;
 
     for (int32_t idx = int32_t(min(range.end, last_c)) - 1; idx >= int32_t(range.start); --idx) {
         uint32_t gid = sorted_ids[uint32_t(idx)];
@@ -654,9 +709,9 @@ kernel void kBackwardNaiveAtomic(
         float dy = float(py) - s.mean_y;
         float power = -0.5f * (s.conic_a * dx * dx + 2.0f * s.conic_b * dx * dy + s.conic_c * dy * dy);
         if (power > 0.0f) continue;
-        if (power < -5.55f) continue;
+        if (power < IGS_MIN_POWER_CUTOFF) continue;
 
-        float g_val = exp2(max(power, -12.0f) * 1.4426950408889634f);
+        float g_val = exp2(max(power, -12.0f) * IGS_LOG2_E);
         float alpha_raw = s.opacity * g_val;
         float alpha = min(IGS_MAX_ALPHA, alpha_raw);
         if (alpha < IGS_MIN_ALPHA) continue;
@@ -664,6 +719,9 @@ kernel void kBackwardNaiveAtomic(
         float inv_one_minus = 1.0f / (1.0f - alpha);
         float T_prev = T_cur * inv_one_minus;
         T_cur = T_prev;
+        if (out_cov2d_depth != nullptr && T_prev > freq_t_thresh) {
+            out_cov2d_depth[gid].maxT_hit = 1.0f;
+        }
 
         float L_dot_c = dot(L_pix, float3(s.color_r, s.color_g, s.color_b));
         float dL_dalpha = T_prev * L_dot_c - s_accum * inv_one_minus;
@@ -672,16 +730,21 @@ kernel void kBackwardNaiveAtomic(
         float w = T_prev * alpha;
         float gamma = (alpha_raw <= IGS_MAX_ALPHA) ? (dL_dalpha * alpha) : 0.0f;
         float d_opa = (alpha_raw <= IGS_MAX_ALPHA) ? (dL_dalpha * g_val) : 0.0f;
+        float d_mx  = gamma * (s.conic_a * dx + s.conic_b * dy);
+        float d_my  = gamma * (s.conic_b * dx + s.conic_c * dy);
 
         igs_atomic_add_grad2d(
             out_grad2d_floats, out_d_color_abs, gid,
-            gamma * (s.conic_a * dx + s.conic_b * dy),
-            gamma * (s.conic_b * dx + s.conic_c * dy),
+            d_mx, d_my,
             -0.5f * gamma * dx * dx,
             -gamma * dx * dy,
             -0.5f * gamma * dy * dy,
             d_opa,
             w * L_pix.x, w * L_pix.y, w * L_pix.z,
             w, w * lum * dx, w * lum * dy, w * fabs(lum));
+        if (out_abs_mean2d != nullptr) {
+            atomic_fetch_add_explicit(&out_abs_mean2d[gid * 2u + 0u], fabs(d_mx), memory_order_relaxed);
+            atomic_fetch_add_explicit(&out_abs_mean2d[gid * 2u + 1u], fabs(d_my), memory_order_relaxed);
+        }
     }
 }

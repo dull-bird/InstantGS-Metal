@@ -35,8 +35,12 @@ void print_usage(const char* prog) {
         << "                                Backward kernel: hardware simdgroup_matrix (matrix),\n"
         << "                                simd_shuffle_xor butterfly (butterfly), or baseline (atomic)\n"
         << "  --loss-mode <standard|edge_aware>\n"
-        << "                                Photometric 0.8*L1+0.2*D-SSIM or +3x3 Laplacian edge loss\n"
-        << "  --active-tiles-ratio <float>  Fraction of 32x32 super-tiles active per step (0.05..1.0)\n"
+        << "                                Official 3x3 fused L1+D-SSIM+L2 or legacy 11x11 edge-aware loss\n"
+        << "  --lambda-dssim <float>        Override D-SSIM loss weight (lambda_l1 = 1 - lambda_dssim)\n"
+        << "  --lambda-l2 <float>           Override L2 loss weight\n"
+        << "  --compact-box-mult <float>    Ellipse tile-walk compactness multiplier (default: 1.0, quality: 0.7)\n"
+        << "  --no-sample-bbox-faces        Disable 6-face bounding-box grid initialization\n"
+        << "  --active-tiles-ratio <float>  Legacy active tile ratio parameter (default: 1.0)\n"
         << "  --bg <black|white|random|alternating>\n"
         << "                                Dynamic training background mode (default: black)\n"
         << "  --max-gaussians <int>         Bounded static UMA Gaussian pool capacity\n"
@@ -239,7 +243,14 @@ int main(int argc, char** argv) {
     bool has_maxg_override  = false;
     uint32_t maxg_override  = 500000u;
     bool has_ratio_override = false;
-    float ratio_override    = 0.70f;
+    float ratio_override    = 1.0f;
+    bool has_dssim_ov       = false;
+    float dssim_ov          = 0.2f;
+    bool has_l2_ov          = false;
+    float l2_ov             = 6.0f;
+    bool has_cbm_ov         = false;
+    float cbm_ov            = 1.0f;
+    bool no_bbox_faces      = false;
     bool has_backend_ov     = false;
     IGSBackwardBackend backend_ov = IGS_BACKEND_SIMD_BUTTERFLY;
     bool has_loss_ov        = false;
@@ -302,6 +313,17 @@ int main(int argc, char** argv) {
         } else if (arg == "--active-tiles-ratio") {
             has_ratio_override = true;
             ratio_override = std::stof(next_val("--active-tiles-ratio"));
+        } else if (arg == "--lambda-dssim") {
+            has_dssim_ov = true;
+            dssim_ov = std::stof(next_val("--lambda-dssim"));
+        } else if (arg == "--lambda-l2") {
+            has_l2_ov = true;
+            l2_ov = std::stof(next_val("--lambda-l2"));
+        } else if (arg == "--compact-box-mult") {
+            has_cbm_ov = true;
+            cbm_ov = std::stof(next_val("--compact-box-mult"));
+        } else if (arg == "--no-sample-bbox-faces") {
+            no_bbox_faces = true;
         } else if (arg == "--bg") {
             has_bg_ov = true;
             std::string v = next_val("--bg");
@@ -356,6 +378,10 @@ int main(int argc, char** argv) {
     if (has_iter_override)  cfg.total_iterations   = iter_override;
     if (has_maxg_override)  cfg.max_gaussians      = maxg_override;
     if (has_ratio_override) cfg.active_tiles_ratio = ratio_override;
+    if (has_dssim_ov)       { cfg.lambda_dssim = dssim_ov; cfg.has_lambda_dssim = true; }
+    if (has_l2_ov)          { cfg.lambda_l2 = l2_ov; cfg.has_lambda_l2 = true; }
+    if (has_cbm_ov)         { cfg.compact_box_mult = cbm_ov; cfg.has_compact_box = true; }
+    if (no_bbox_faces)      cfg.sample_bbox_faces  = false;
     if (has_backend_ov)     cfg.backend            = backend_ov;
     if (has_loss_ov)        cfg.loss_mode          = loss_ov;
     if (has_bg_ov)          cfg.bg_mode            = bg_ov;
@@ -405,6 +431,7 @@ int main(int argc, char** argv) {
 
     IGSEngineStatsC st = engine.get_stats();
     std::cout << std::fixed << std::setprecision(3)
+              << "[InstantGS-Metal] Structure tensor time: " << engine.structure_tensor_time_sec() << " s\n"
               << "[InstantGS-Metal] Training complete in " << st.elapsed_train_sec << " s ("
               << std::setprecision(2) << st.ms_per_step << " ms/step) | "
               << "Active splats: " << st.active_gaussians << " | "
@@ -500,10 +527,14 @@ int main(int argc, char** argv) {
         IGSComparisonStatsC cst = engine.get_comparison_stats();
         const double steps_per_sec = st.elapsed_train_sec > 0.0f
             ? double(st.current_iteration) / double(st.elapsed_train_sec) : 0.0;
+        const char* preset_str = (preset == igs::TrainingPreset::Fast) ? "fast"
+            : ((preset == igs::TrainingPreset::Quality) ? "quality" : "default");
         ofs << std::fixed << std::setprecision(6)
             << "{\n"
             << "  \"scene\": \"" << json_escape(fs::path(scene_dir).filename().string()) << "\",\n"
+            << "  \"preset\": \"" << preset_str << "\",\n"
             << "  \"device\": \"" << json_escape(engine.device_name()) << "\",\n"
+            << "  \"structure_tensor_time_sec\": " << engine.structure_tensor_time_sec() << ",\n"
             << "  \"train_iterations\": " << st.current_iteration << ",\n"
             << "  \"train_seconds\": " << st.elapsed_train_sec << ",\n"
             << "  \"ms_per_step\": " << st.ms_per_step << ",\n"

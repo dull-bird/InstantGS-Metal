@@ -27,6 +27,7 @@ if(APPLE)
         LossAndSuperTiles
         RasterBackward
         OptimizerAndDensity
+        StructureTensor
     )
     set(IGS_AIR_FILES "")
     foreach(SHADER_NAME IN LISTS IGS_METAL_SHADERS)

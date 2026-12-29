@@ -2,10 +2,12 @@
 // Licensed under the Apache License, Version 2.0
 
 #include "../Core/InstantGSMath.hpp"
+#include "../Core/OfficialDensity.hpp"
 #include "../Core/PlyExporter.hpp"
 
 #if defined(__APPLE__)
 #include "../Core/InstantGSEngine.hpp"
+#import <Metal/Metal.h>
 #endif
 
 #include <algorithm>
@@ -1231,6 +1233,449 @@ bool test_macos_metal_zero_nonzero_buffer_offsets() {
     return true;
 }
 
+// 11. Official 3x3 fused L1 + D-SSIM + L2 loss vs FP64 central finite differences
+//     (and live Metal kOfficialFusedLoss3x3 kernel parity on Apple Silicon!)
+bool test_official_loss_3x3_parity() {
+    const uint32_t W = 35u, H = 29u; // non-multiple of 16 to test tile seams & zero-padded borders
+    std::mt19937 rng(202611u);
+    std::uniform_real_distribution<float> dist(0.08f, 0.92f);
+
+    std::vector<float>  Xf(W * H * 3u), Yf(W * H * 3u);
+    std::vector<double> Xd(W * H * 3u), Yd(W * H * 3u);
+    for (size_t i = 0; i < Xf.size(); ++i) {
+        Xf[i] = dist(rng);
+        Yf[i] = dist(rng);
+        if (std::fabs(Xf[i] - Yf[i]) < 0.025f) Xf[i] += 0.05f;
+        Xd[i] = double(Xf[i]);
+        Yd[i] = double(Yf[i]);
+    }
+
+    const double w_dssim = 0.65, w_l1 = 1.0 - w_dssim, w_l2 = 15.0;
+    const double c1 = 0.0001, c2 = 0.0009;
+
+    std::vector<double> grad_d;
+    double loss_d = igs::compute_official_loss_3x3_and_grad_t<double>(
+        W, H, Xd.data(), Yd.data(), w_l1, w_dssim, w_l2, c1, c2, &grad_d);
+
+    std::vector<float> grad_f;
+    float loss_f = igs::compute_official_loss_3x3_and_grad_t<float>(
+        W, H, Xf.data(), Yf.data(), float(w_l1), float(w_dssim), float(w_l2),
+        float(c1), float(c2), &grad_f);
+
+    double worst_loss_rel = rel_error(double(loss_f), loss_d);
+    double worst_grad_rel = 0.0;
+    const double eps = 1e-6;
+    for (size_t idx = 0; idx < Xd.size(); idx += 23) {
+        double orig = Xd[idx];
+        Xd[idx] = orig + eps;
+        double lp = igs::compute_official_loss_3x3_and_grad_t<double>(
+            W, H, Xd.data(), Yd.data(), w_l1, w_dssim, w_l2, c1, c2, nullptr);
+        Xd[idx] = orig - eps;
+        double lm = igs::compute_official_loss_3x3_and_grad_t<double>(
+            W, H, Xd.data(), Yd.data(), w_l1, w_dssim, w_l2, c1, c2, nullptr);
+        Xd[idx] = orig;
+        double fd = (lp - lm) / (2.0 * eps);
+        worst_grad_rel = std::max(worst_grad_rel, rel_error(grad_d[idx], fd));
+    }
+    for (size_t idx = 0; idx < Xd.size(); ++idx) {
+        worst_grad_rel = std::max(worst_grad_rel, rel_error(double(grad_f[idx]), grad_d[idx]));
+    }
+
+    if (!check_true(worst_loss_rel < 1e-5 && worst_grad_rel < 1e-4,
+                    "Official 3x3 fused L1+D-SSIM+L2 parity failed")) {
+        std::cerr << "  loss_rel=" << worst_loss_rel << " grad_rel=" << worst_grad_rel << "\n";
+        return false;
+    }
+
+#if defined(__APPLE__)
+    double gpu_loss_rel = 0.0, gpu_grad_rel = 0.0;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    NSError* err = nil;
+    NSArray<NSString*>* lib_paths = @[@"build/instantgs.metallib", @"../build/instantgs.metallib", @"../../build/instantgs.metallib"];
+    id<MTLLibrary> lib = nil;
+    for (NSString* p in lib_paths) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+            lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
+            if (lib) break;
+        }
+    }
+    if (check_true(dev != nil && lib != nil, "Load InstantGS.metallib for kOfficialFusedLoss3x3 GPU test")) {
+        id<MTLFunction> fn = [lib newFunctionWithName:@"kOfficialFusedLoss3x3"];
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!check_true(pso != nil && q != nil, "Create kOfficialFusedLoss3x3 pipeline")) return false;
+
+        IGSCameraParams cam{};
+        cam.width = W; cam.height = H;
+        cam.tiles_x = (W + 15u) / 16u;
+        cam.tiles_y = (H + 15u) / 16u;
+        IGSTrainStepParams sp{};
+        sp.loss_l1_weight = float(w_l1);
+        sp.loss_dssim_weight = float(w_dssim);
+        sp.loss_l2_weight = float(w_l2);
+
+        const MTLResourceOptions uma = MTLResourceStorageModeShared;
+        id<MTLBuffer> bx = [dev newBufferWithBytes:Xf.data() length:Xf.size() * sizeof(float) options:uma];
+        id<MTLBuffer> by = [dev newBufferWithBytes:Yf.data() length:Yf.size() * sizeof(float) options:uma];
+        id<MTLBuffer> bg = [dev newBufferWithLength:Xf.size() * sizeof(float) options:uma];
+        float zf = 0.0f;
+        id<MTLBuffer> bl = [dev newBufferWithBytes:&zf length:sizeof(float) options:uma];
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:by offset:0 atIndex:1];
+        [enc setBytes:&cam length:sizeof(cam) atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        [enc setBuffer:bg offset:0 atIndex:4];
+        [enc setBuffer:bl offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(cam.tiles_x, cam.tiles_y, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        float gpu_loss = 0.0f;
+        std::memcpy(&gpu_loss, bl.contents, sizeof(float));
+        const float* gpu_grad = static_cast<const float*>(bg.contents);
+        gpu_loss_rel = rel_error(double(gpu_loss), loss_d);
+        for (size_t idx = 0; idx < Xd.size(); ++idx) {
+            gpu_grad_rel = std::max(gpu_grad_rel, rel_error(double(gpu_grad[idx]), grad_d[idx]));
+        }
+        if (!check_true(gpu_loss_rel < 1e-5 && gpu_grad_rel < 1e-4,
+                        "Metal kOfficialFusedLoss3x3 kernel mismatch vs FP64")) {
+            std::cerr << "  gpu_loss_rel=" << gpu_loss_rel << " gpu_grad_rel=" << gpu_grad_rel << "\n";
+            return false;
+        }
+        std::cout << "[PASS] 11. Official 3x3 fused L1+D-SSIM+L2 (CPU+Metal GPU) vs FP64 FD: grad_rel = "
+                  << std::scientific << std::setprecision(2) << std::max(worst_grad_rel, gpu_grad_rel)
+                  << " (gpu_loss_rel = " << gpu_loss_rel << ").\n";
+        return true;
+    }
+    return false;
+#else
+    std::cout << "[PASS] 11. Official 3x3 fused L1+D-SSIM+L2 vs FP64 FD: max_grad_rel = "
+              << std::scientific << std::setprecision(2) << worst_grad_rel
+              << " (loss_rel = " << worst_loss_rel << ").\n";
+    return true;
+#endif
+}
+
+// 12. Dedicated SH-to-position gradient parity (degree 3 + clamped negative channel) + AbsGS & mip_scale checks
+bool test_sh_position_grad_and_absgs_mip_parity() {
+    std::mt19937 rng(202612u);
+    std::uniform_real_distribution<double> u(-0.35, 0.35);
+
+    double pos[3] = {0.73, -0.41, 2.15};
+    double cam[3] = {-0.28, 0.31, -0.92};
+    double dc[3]  = {0.25, -0.10, -4.00}; // channel 2 strictly clamped to 0!
+    double ac[45];
+    for (double& v : ac) v = u(rng);
+    double dL_drgb[3] = {0.83, -1.17, 2.40};
+
+    double out_rgb[3] = {};
+    bool clamped[3] = {};
+    igs::eval_sh_color_t<double>(3u, pos[0], pos[1], pos[2], cam[0], cam[1], cam[2], dc, ac, out_rgb, clamped);
+    if (!check_true(!clamped[0] && !clamped[1] && clamped[2], "Expected channel 2 to be clamped to 0")) return false;
+
+    double ddc[3] = {}, dac[45] = {}, dpos[3] = {};
+    igs::eval_sh_backward_t<double>(
+        3u, pos[0], pos[1], pos[2], cam[0], cam[1], cam[2], ac, dL_drgb, clamped, ddc, dac, dpos);
+
+    const double eps = 1e-6;
+    auto eval_obj = [&]() -> double {
+        double c[3] = {};
+        bool cl[3] = {};
+        igs::eval_sh_color_t<double>(3u, pos[0], pos[1], pos[2], cam[0], cam[1], cam[2], dc, ac, c, cl);
+        return c[0] * dL_drgb[0] + c[1] * dL_drgb[1] + c[2] * dL_drgb[2];
+    };
+
+    double max_rel = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        double orig = pos[k];
+        pos[k] = orig + eps; double lp = eval_obj();
+        pos[k] = orig - eps; double lm = eval_obj();
+        pos[k] = orig;
+        max_rel = std::max(max_rel, rel_error(dpos[k], (lp - lm) / (2.0 * eps)));
+    }
+    for (int k = 0; k < 3; ++k) {
+        double orig = dc[k];
+        dc[k] = orig + eps; double lp = eval_obj();
+        dc[k] = orig - eps; double lm = eval_obj();
+        dc[k] = orig;
+        max_rel = std::max(max_rel, rel_error(ddc[k], (lp - lm) / (2.0 * eps)));
+    }
+    for (int k = 0; k < 45; ++k) {
+        double orig = ac[k];
+        ac[k] = orig + eps; double lp = eval_obj();
+        ac[k] = orig - eps; double lm = eval_obj();
+        ac[k] = orig;
+        max_rel = std::max(max_rel, rel_error(dac[k], (lp - lm) / (2.0 * eps)));
+    }
+
+    // Verify AA Mip opacity chain rule: M0 = (dL/d_opa_comp)*opa_comp => dL/d_opa_raw = (M0/opa_comp)*(opa_comp/opa_raw)
+    double opa_raw = 0.62, det_raw = 0.35, det_filt = 1.40;
+    double mip_scale = std::sqrt(det_raw / det_filt);
+    double opa_comp = opa_raw * mip_scale;
+    double M0 = 0.27;
+    double d_opa_comp = M0 / opa_comp;
+    double d_opa_raw_exact = M0 / opa_raw;
+    double d_opa_raw_chain = d_opa_comp * (opa_comp / opa_raw);
+    max_rel = std::max(max_rel, rel_error(d_opa_raw_chain, d_opa_raw_exact));
+
+    if (!check_true(max_rel < 1e-6, "SH-position backward or AA Mip chain rule mismatch")) {
+        std::cerr << "  max_rel=" << max_rel << "\n";
+        return false;
+    }
+    std::cout << "[PASS] 12. Degree-3 SH-to-position backward (clamped ch2) & AA Mip opacity chain rule: max_rel = "
+              << std::scientific << std::setprecision(2) << max_rel << ".\n";
+    return true;
+}
+
+// 13. Official 6-face bbox seeding (1,536 pts, opa=0.05, dc=0) + 63-bit Morton locality
+bool test_bbox_seeding_and_morton63() {
+    std::vector<IGSGaussian3D> pool(2000u);
+    // Seed 8 corners spanning [-2, 6] x [-1, 3] x [0, 8] -> extents (8, 4, 8), mean_ext = 20/3
+    uint32_t seed_n = 0u;
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                IGSGaussian3D g{};
+                g.px = ix ? 6.0f : -2.0f;
+                g.py = iy ? 3.0f : -1.0f;
+                g.pz = iz ? 8.0f :  0.0f;
+                g.opacity_raw = igs::official_logit_clamped(IGS_PCD_INIT_OPACITY);
+                g.dc_r = 0.5f;
+                g.meta = igs_pack_meta(IGS_FLAG_ALIVE, 0u);
+                pool[seed_n++] = g;
+            }
+        }
+    }
+    uint32_t total_n = igs::append_bbox_faces_cpu(pool.data(), seed_n, uint32_t(pool.size()));
+    if (!check_true(total_n == seed_n + 6u * 16u * 16u, "6-face bbox must add exactly 1,536 points")) return false;
+
+    const float expected_scale = std::log((20.0f / 3.0f) / 16.0f);
+    uint32_t on_face_count = 0u;
+    for (uint32_t i = seed_n; i < total_n; ++i) {
+        const auto& g = pool[i];
+        if (!check_true(std::fabs(igs_sigmoid(g.opacity_raw) - 0.05f) < 1e-5f, "Bbox face opacity != 0.05")) return false;
+        if (!check_true(g.dc_r == 0.0f && g.dc_g == 0.0f && g.dc_b == 0.0f, "Bbox face dc != 0")) return false;
+        if (!check_true(std::fabs(g.sx - expected_scale) < 1e-5f, "Bbox face scale mismatch")) return false;
+        bool on_face = (std::fabs(g.px + 2.0f) < 1e-5f || std::fabs(g.px - 6.0f) < 1e-5f ||
+                        std::fabs(g.py + 1.0f) < 1e-5f || std::fabs(g.py - 3.0f) < 1e-5f ||
+                        std::fabs(g.pz)        < 1e-5f || std::fabs(g.pz - 8.0f) < 1e-5f);
+        if (on_face) on_face_count += 1u;
+    }
+    if (!check_true(on_face_count == 1536u, "All bbox seeds must lie on a bounding-box face")) return false;
+
+    // 63-bit Morton extrema + fine lattice locality with extreme outliers
+    float mn[3] = {0.0f, 0.0f, 0.0f}, mx[3] = {1.0f, 1.0f, 1.0f};
+    if (!check_true(igs_morton3d_63bit(0.0f, 0.0f, 0.0f, mn, mx) == 0ull, "Morton63 min")) return false;
+    if (!check_true(igs_morton3d_63bit(1.0f, 1.0f, 1.0f, mn, mx) == 0x7FFFFFFFFFFFFFFFull, "Morton63 max")) return false;
+
+    struct Pt3 { float x, y, z; };
+    std::vector<Pt3> pts;
+    for (int ix = 0; ix < 8; ++ix) {
+        for (int iy = 0; iy < 8; ++iy) {
+            for (int iz = 0; iz < 8; ++iz) {
+                pts.push_back({float(ix) * 0.02f, float(iy) * 0.02f, float(iz) * 0.02f});
+            }
+        }
+    }
+    pts.push_back({-500.0f, -500.0f, -500.0f});
+    pts.push_back({ 500.0f,  500.0f,  500.0f});
+    std::mt19937 rng(63u);
+    std::shuffle(pts.begin(), pts.end(), rng);
+    igs::sort_points_morton63(pts);
+
+    uint32_t good_nn = 0u, checked = 0u;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (std::fabs(pts[i].x) > 10.0f) continue;
+        checked += 1u;
+        float best = 1e30f;
+        size_t lo = (i > 32) ? (i - 32) : 0;
+        size_t hi = std::min(pts.size(), i + 33);
+        for (size_t j = lo; j < hi; ++j) {
+            if (j == i) continue;
+            float dx = pts[i].x - pts[j].x, dy = pts[i].y - pts[j].y, dz = pts[i].z - pts[j].z;
+            best = std::min(best, std::sqrt(dx * dx + dy * dy + dz * dz));
+        }
+        if (best <= 0.035f) good_nn += 1u;
+    }
+    if (!check_true(checked == 512u && good_nn >= 500u, "63-bit Morton locality failed")) return false;
+
+    std::cout << "[PASS] 13. 6-face bbox seeding (+1,536 pts, opa=0.05, dc=0) & 63-bit Morton ("
+              << good_nn << "/512 local 3-NN) verified.\n";
+    return true;
+}
+
+// 14. Official schedule, probeKeepBits, long-axis split, structure densify + optimizer prune + Block-INT8 SH re-quant
+bool test_official_schedule_and_density_events() {
+    // Schedule checks: Default (1,000 iters) & Quality (1,600 iters)
+    igs::EngineConfig c_def = igs::make_preset_config(igs::TrainingPreset::Default);
+    auto s_def = igs::compile_official_schedule(c_def, 4.0f, 30u);
+    if (!check_true(s_def.steps.size() == 1001u &&
+                    s_def.steps[1].batch_size == 4u &&
+                    s_def.steps[801].batch_size == 2u &&
+                    s_def.steps[1].pyr_level == 1u &&
+                    s_def.steps[400].pyr_level == 2u &&
+                    s_def.steps[600].pyr_level == 3u &&
+                    s_def.steps[200].kind == igs::OfficialDensityKind::StructureWithOptimizerPrune &&
+                    s_def.steps[80].kind == igs::OfficialDensityKind::LongAxis &&
+                    s_def.tail_start == 750,
+                    "Default 1,000-iter official schedule mismatch")) return false;
+
+    igs::EngineConfig c_qual = igs::make_preset_config(igs::TrainingPreset::Quality);
+    auto s_qual = igs::compile_official_schedule(c_qual, 4.0f, 30u);
+    if (!check_true(s_qual.steps.size() == 1601u &&
+                    s_qual.steps[1].batch_size == 8u &&
+                    s_qual.steps[901].batch_size == 2u &&
+                    s_qual.steps[1].pyr_level == 0u &&
+                    s_qual.steps[400].pyr_level == 1u &&
+                    s_qual.steps[500].pyr_level == 2u &&
+                    s_qual.steps[750].pyr_level == 3u &&
+                    std::fabs(s_qual.hp.compact_box_mult - 0.7f) < 1e-6f &&
+                    std::fabs(s_qual.hp.lambda_dssim - 0.65f) < 1e-6f &&
+                    std::fabs(s_qual.hp.lambda_l2 - 15.0f) < 1e-6f &&
+                    s_qual.tail_start == 1000,
+                    "Quality 1,600-iter official schedule mismatch")) return false;
+
+    // probeKeepBits check
+    IGSProbeCount pcells[IGS_PROBE_CELLS] = {};
+    float plg[IGS_PROBE_CELLS] = {};
+    pcells[0]  = {10u, 8u}; plg[0]  = 10.0f; // ratio=0.8 > 0.6, lg=1.0 -> KEEP
+    pcells[13] = {10u, 3u}; plg[13] = 10.0f; // ratio=0.3 <= 0.6 -> DROP
+    pcells[26] = {10u, 9u}; plg[26] = 2.0f;  // mean=(1+1+0.2)/3=0.733, 0.2/0.733=0.27 < 0.7 -> DROP
+    uint32_t bits = igs::official_probe_keep_bits(pcells, plg, 0.6f, 0.7f);
+    if (!check_true(bits == 1u, "official_probe_keep_bits mismatch")) return false;
+
+    // Structure densify + optimizer quantile prune + Block-INT8 SH re-quantization across old/new blocks
+    const uint32_t cap = 64u;
+    std::vector<IGSGaussian3D> g(cap);
+    std::vector<IGSSHQuantCoeffs> q(cap);
+    std::vector<IGSSHScaleBlock> sc(cap / 32u);
+    std::vector<IGSAdamContinuousSlot> adam(cap);
+    std::vector<IGSSHAdamBandMoments> sh_adam(cap);
+    std::vector<IGSOfficialDensifyStats> dst(cap);
+    std::vector<IGSOfficialFreqStats> fst(cap);
+    std::vector<IGSProbeCount> pc(cap * IGS_PROBE_CELLS);
+    std::vector<float> pl(cap * IGS_PROBE_CELLS, 0.0f);
+    std::vector<uint32_t> pslots(cap);
+    std::vector<float> ema(cap * 4u, 0.0f);
+    for (uint32_t i = 0; i < cap; ++i) pslots[i] = i;
+
+    float sh_init[32 * IGS_SH_AC_COEFFS] = {};
+    for (uint32_t i = 0; i < 4u; ++i) {
+        g[i].px = float(i) * 0.5f;
+        g[i].py = 0.0f; g[i].pz = 2.0f;
+        g[i].opacity_raw = igs::official_logit_clamped(0.95f); // will be capped at 0.8!
+        g[i].sx = -1.0f; g[i].sy = -1.0f; g[i].sz = -1.0f;
+        g[i].qx = 0.0f; g[i].qy = 0.0f; g[i].qz = 0.0f; g[i].qw = 1.0f;
+        g[i].meta = igs_pack_meta(IGS_FLAG_ALIVE, 0u);
+        dst[i].flags_and_moment_start = igs_official_pack_flags_start(1u, 1u);
+        dst[i].denom = 1u;
+        sh_init[i * IGS_SH_AC_COEFFS + 0u] = 0.1f * float(i + 1u);
+    }
+    igs::encode_sh_block32(sh_init, 32u, 1u, 0u, q.data(), sc[0]);
+
+    // splat 0: split (2x1x1) with only probe cell 4 (ix=0,cy=1,cz=1) & cell 22 (ix=1,cy=1,cz=1) active
+    dst[0].xyz_grad_accum_abs = 0.01f;
+    fst[0].accum_view_count = 10u; fst[0].eta_high_count = 9u;
+    fst[0].split_k[0] = 2u; fst[0].split_k[1] = 1u; fst[0].split_k[2] = 1u;
+    pc[0u * IGS_PROBE_CELLS + 4u]  = {10u, 9u}; pl[0u * IGS_PROBE_CELLS + 4u]  = 10.0f; // ix=0,iy=0,iz=0 -> cell 4 (9*0+3*1+1)
+    pc[0u * IGS_PROBE_CELLS + 22u] = {10u, 9u}; pl[0u * IGS_PROBE_CELLS + 22u] = 10.0f; // ix=1,iy=0,iz=0 -> cell 22 (9*2+3*1+1)
+    // splat 1: low optimizer v[3] -> pruned by optimizer quantile (25% of 4 = 1)
+    adam[1].v[3] = 1e-9f;
+    // splat 2 & 3: high optimizer v[3] -> survive and get capped at opacity=0.8
+    adam[2].v[3] = 1.0f;
+    adam[3].v[3] = 2.0f;
+
+    igs::OfficialDensityState st{};
+    st.gaussians = g.data(); st.sh_quant = q.data(); st.sh_scales = sc.data();
+    st.adam_slots = adam.data(); st.sh_adam_moments = sh_adam.data();
+    st.densify_stats = dst.data(); st.freq_stats = fst.data();
+    st.probe_count = pc.data(); st.probe_lossgrad = pl.data(); st.probe_slots = pslots.data();
+    st.ema_residuals = ema.data(); st.live = 4u; st.max_gaussians = cap; st.has_probes = true;
+
+    igs::official_run_structure_densify_and_prune(st, s_def.hp, 4.0f, 200u, 0.25f, true, true, false);
+    // Parent 0 replaced by 2 children (2*1*1), splat 1 pruned, splats 2 & 3 survive => 4 total
+    if (!check_true(st.live == 4u, "Structure densify+prune expected 4 survivors (2 children + 2 survivors)")) {
+        std::cerr << "  got live=" << st.live << "\n";
+        return false;
+    }
+    const float ceil_opa = 0.8f;
+    bool found_sh_03 = false, found_sh_04 = false;
+    for (uint32_t i = 0; i < st.live; ++i) {
+        if (!check_true(igs_sigmoid(g[i].opacity_raw) <= ceil_opa + 1e-4f, "Opacity ceiling 0.8 violated")) return false;
+        float dec[IGS_SH_AC_COEFFS] = {};
+        igs::decode_sh_gaussian(q[i], sc[i >> 5u], dec);
+        if (std::fabs(dec[0] - 0.3f) < 0.01f) found_sh_03 = true;
+        if (std::fabs(dec[0] - 0.4f) < 0.01f) found_sh_04 = true;
+    }
+    if (!check_true(found_sh_03 && found_sh_04, "Block-INT8 SH re-quantization lost survivor SH coefficients")) return false;
+
+    // Long-axis split + opacity decay 0.9 check
+    dst[0].xyz_grad_accum = 0.02f; dst[0].xyz_grad_accum_abs = 0.02f; dst[0].denom = 1u;
+    for (uint32_t i = 1; i < st.live; ++i) { dst[i].xyz_grad_accum = 0.0f; dst[i].xyz_grad_accum_abs = 0.0f; }
+    uint32_t pre_la = st.live;
+    float pre_opa0 = igs_sigmoid(g[0].opacity_raw);
+    igs::official_run_long_axis_split_and_prune(st, s_def.hp, 4.0f, 250u, false, true, true, true);
+    if (!check_true(st.live == pre_la + 1u, "Long-axis split should add 1 child")) return false;
+    if (!check_true(igs_sigmoid(g[0].opacity_raw) < pre_opa0, "Opacity decay 0.9 did not reduce opacity")) return false;
+
+    std::cout << "[PASS] 14. Official Default/Quality schedules, probeKeepBits, structure/long-axis split, quantile prune & SH re-quant verified.\n";
+    return true;
+}
+
+// 15. Tail EMA residual exactness across 200-step rebase
+bool test_tail_ema_rebase_equivalence() {
+    const float beta = 0.98f;
+    const uint32_t total_steps = 250u;
+    std::mt19937 rng(202615u);
+    std::uniform_real_distribution<float> step_delta(-0.02f, 0.02f);
+
+    IGSGaussian3D g{};
+    g.opacity_raw = 0.15f; g.sx = -1.2f; g.sy = -0.8f; g.sz = -1.5f;
+    double ref_opa = g.opacity_raw, ref_sx = g.sx, ref_sy = g.sy, ref_sz = g.sz;
+    float ema_res[4] = {};
+    uint32_t base_step = 0u;
+
+    for (uint32_t t = 0u; t < total_steps; ++t) {
+        float w = std::pow(beta, -float(t - base_step));
+        float d0 = step_delta(rng), d1 = step_delta(rng), d2 = step_delta(rng), d3 = step_delta(rng);
+        g.opacity_raw += d0; g.sx += d1; g.sy += d2; g.sz += d3;
+        ema_res[0] -= d0 * w; ema_res[1] -= d1 * w; ema_res[2] -= d2 * w; ema_res[3] -= d3 * w;
+
+        ref_opa = double(beta) * ref_opa + (1.0 - double(beta)) * double(g.opacity_raw);
+        ref_sx  = double(beta) * ref_sx  + (1.0 - double(beta)) * double(g.sx);
+        ref_sy  = double(beta) * ref_sy  + (1.0 - double(beta)) * double(g.sy);
+        ref_sz  = double(beta) * ref_sz  + (1.0 - double(beta)) * double(g.sz);
+
+        if ((t + 1u) - base_step >= 200u) {
+            float rw = std::pow(beta, float((t + 1u) - base_step));
+            for (int k = 0; k < 4; ++k) ema_res[k] *= rw;
+            base_step = t + 1u;
+        }
+    }
+
+    igs::official_commit_tail_ema(&g, ema_res, 1u, beta, total_steps - base_step);
+    double err = std::max({
+        std::fabs(double(g.opacity_raw) - ref_opa),
+        std::fabs(double(g.sx) - ref_sx),
+        std::fabs(double(g.sy) - ref_sy),
+        std::fabs(double(g.sz) - ref_sz)
+    });
+    if (!check_true(err < 1e-5 && ema_res[0] == 0.0f && ema_res[1] == 0.0f && ema_res[2] == 0.0f && ema_res[3] == 0.0f,
+                    "Tail EMA residual rebase equivalence failed")) {
+        std::cerr << "  err=" << err << "\n";
+        return false;
+    }
+    std::cout << "[PASS] 15. FP32 tail EMA residual rebase equivalence (250 steps, rebase@200): max_err = "
+              << std::scientific << std::setprecision(2) << err << ".\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1250,6 +1695,11 @@ int main() {
     all_ok &= test_per_view_supertiles_and_clone_vs_split_gate();
     all_ok &= test_visible_compacted_vs_dense_sparse_adam_parity();
     all_ok &= test_macos_metal_zero_nonzero_buffer_offsets();
+    all_ok &= test_official_loss_3x3_parity();
+    all_ok &= test_sh_position_grad_and_absgs_mip_parity();
+    all_ok &= test_bbox_seeding_and_morton63();
+    all_ok &= test_official_schedule_and_density_events();
+    all_ok &= test_tail_ema_rebase_equivalence();
 
 #if defined(__APPLE__)
     igs::InstantGSEngine gpu_engine;

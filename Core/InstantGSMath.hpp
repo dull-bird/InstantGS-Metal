@@ -144,6 +144,132 @@ inline void sort_points_morton3d(std::vector<PointT>& pts) {
     pts.swap(sorted);
 }
 
+// Official 63-bit 3D Morton Z-order sort over exact [min, max] bounds (matches densification_kernels.cu)
+template <typename PointT>
+inline void sort_points_morton63(std::vector<PointT>& pts) {
+    if (pts.size() <= 1) return;
+    const size_t n = pts.size();
+    float mn[3] = {pts[0].x, pts[0].y, pts[0].z};
+    float mx[3] = {pts[0].x, pts[0].y, pts[0].z};
+    for (size_t i = 1; i < n; ++i) {
+        mn[0] = std::min(mn[0], pts[i].x); mx[0] = std::max(mx[0], pts[i].x);
+        mn[1] = std::min(mn[1], pts[i].y); mx[1] = std::max(mx[1], pts[i].y);
+        mn[2] = std::min(mn[2], pts[i].z); mx[2] = std::max(mx[2], pts[i].z);
+    }
+    std::vector<std::pair<uint64_t, size_t>> keyed(n);
+    for (size_t i = 0; i < n; ++i) {
+        keyed[i] = {igs_morton3d_63bit(pts[i].x, pts[i].y, pts[i].z, mn, mx), i};
+    }
+    std::stable_sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    std::vector<PointT> sorted(n);
+    for (size_t i = 0; i < n; ++i) sorted[i] = pts[keyed[i].second];
+    pts.swap(sorted);
+}
+
+// Official InstantGS 3x3 fused L1 + D-SSIM + L2 reference (matches loss.cu and kOfficialFusedLoss3x3)
+template <typename T>
+inline T compute_official_loss_3x3_and_grad_t(
+    uint32_t width, uint32_t height,
+    const T* pred, const T* target,
+    T lambda_l1, T lambda_dssim, T lambda_l2,
+    T c1, T c2,
+    std::vector<T>* out_grad)
+{
+    const size_t npix = size_t(width) * size_t(height);
+    const T inv_n = T(1) / T(3u * npix);
+    if (out_grad) out_grad->assign(npix * 3u, T(0));
+
+    constexpr double kEdge = 0.307801329123;
+    constexpr double kMid  = 0.384397341753;
+    const T w1d[3] = {T(kEdge), T(kMid), T(kEdge)};
+    const T edge = T(kEdge);
+    const T edge_sq = edge * edge;
+    const T scaled_c2 = c2 / edge_sq;
+
+    T total_loss = T(0);
+    std::vector<T> dm_mu1(npix), dm_s11(npix), dm_s12(npix);
+    for (uint32_t ch = 0u; ch < 3u; ++ch) {
+        for (uint32_t y = 0u; y < height; ++y) {
+            for (uint32_t x = 0u; x < width; ++x) {
+                size_t p = size_t(y) * width + x;
+                T px = pred[p * 3u + ch];
+                T py = target[p * 3u + ch];
+                T diff = px - py;
+                total_loss += inv_n * (lambda_l1 * std::fabs(diff) + lambda_l2 * diff * diff);
+                if (out_grad) {
+                    T g_l1 = (diff > T(0)) ? lambda_l1 : ((diff < T(0)) ? -lambda_l1 : T(0));
+                    (*out_grad)[p * 3u + ch] += inv_n * (g_l1 + T(2) * lambda_l2 * diff);
+                }
+
+                T sx = T(0), sy = T(0), sxx = T(0), syy = T(0), sxy = T(0);
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int yy = int(y) + dy;
+                    if (yy < 0 || yy >= int(height)) continue;
+                    T wy = w1d[dy + 1] / edge;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int xx = int(x) + dx;
+                        if (xx < 0 || xx >= int(width)) continue;
+                        T w = wy * (w1d[dx + 1] / edge);
+                        size_t q = size_t(yy) * width + size_t(xx);
+                        T vx = pred[q * 3u + ch];
+                        T vy = target[q * 3u + ch];
+                        sx += w * vx;
+                        sy += w * vy;
+                        sxx += w * vx * vx;
+                        syy += w * vy * vy;
+                        sxy += w * vx * vy;
+                    }
+                }
+                T mu1 = edge_sq * sx;
+                T mu2 = edge_sq * sy;
+                T sig1_sq = sxx - mu1 * sx;
+                T sig2_sq = syy - mu2 * sy;
+                T sig12   = sxy - mu1 * sy;
+                T C = T(2) * mu1 * mu2 + c1;
+                T D = T(2) * sig12 + scaled_c2;
+                T A = mu1 * mu1 + mu2 * mu2 + c1;
+                T B = sig1_sq + sig2_sq + scaled_c2;
+                T ssim = (C * D) / (A * B);
+                total_loss += inv_n * lambda_dssim * (T(1) - ssim);
+
+                T inv_ab = T(1) / (A * B);
+                T cd_inv_ab2 = C * D * inv_ab * inv_ab;
+                dm_mu1[p] = mu2 * (edge_sq * D - C) * inv_ab - mu1 * cd_inv_ab2 * (edge_sq * B - A);
+                dm_s11[p] = -cd_inv_ab2 * A;
+                dm_s12[p] = C * inv_ab;
+            }
+        }
+        if (out_grad && lambda_dssim != T(0)) {
+            for (uint32_t y = 0u; y < height; ++y) {
+                for (uint32_t x = 0u; x < width; ++x) {
+                    size_t p = size_t(y) * width + x;
+                    T f0 = T(0), f1 = T(0), f2 = T(0);
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        int yy = int(y) + dy;
+                        if (yy < 0 || yy >= int(height)) continue;
+                        T wy = w1d[dy + 1] / edge;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            int xx = int(x) + dx;
+                            if (xx < 0 || xx >= int(width)) continue;
+                            T w = wy * (w1d[dx + 1] / edge);
+                            size_t q = size_t(yy) * width + size_t(xx);
+                            f0 += w * dm_mu1[q];
+                            f1 += w * dm_s11[q];
+                            f2 += w * dm_s12[q];
+                        }
+                    }
+                    T vx = pred[p * 3u + ch];
+                    T vy = target[p * 3u + ch];
+                    (*out_grad)[p * 3u + ch] += (T(-2) * lambda_dssim * inv_n) * (f0 + vx * f1 + vy * f2);
+                }
+            }
+        }
+    }
+    return total_loss;
+}
+
 // -----------------------------------------------------------------------------
 // 32-Gaussian Block-INT8 (FP8 E5M3 Scale + PCG32 SR) Encode / Decode / Eval
 // -----------------------------------------------------------------------------
@@ -960,7 +1086,7 @@ inline void rasterize_forward_t(
                         if (power > T(0)) continue;
                         T g_val;
                         if constexpr (std::is_same_v<T, float>) {
-                            if (power < -5.55f) continue;
+                            if (power < IGS_MIN_POWER_CUTOFF) continue;
                             g_val = igs_fast_exp_power(power);
                         } else {
                             g_val = std::exp(power);
@@ -970,7 +1096,7 @@ inline void rasterize_forward_t(
                         if (alpha < T(IGS_MIN_ALPHA)) continue;
 
                         T next_T = trans * (T(1) - alpha);
-                        if (next_T < T(1e-4)) break;
+                        if (next_T < T(IGS_STOP_TRANSMITTANCE)) break;
 
                         T w = trans * alpha;
                         cr += w * s.rgb[0];
@@ -1121,7 +1247,7 @@ inline void rasterize_backward_cpu_mirror(
                                 float dx = float(px) - s.mean_x;
                                 float dy = float(py) - s.mean_y;
                                 float power = -0.5f * (s.conic_a * dx * dx + 2.0f * s.conic_b * dx * dy + s.conic_c * dy * dy);
-                                if (power > 0.0f || power < -5.55f) continue;
+                                if (power > 0.0f || power < IGS_MIN_POWER_CUTOFF) continue;
                                 float g_val = igs_fast_exp_power(power);
                                 float alpha_raw = s.opacity * g_val;
                                 float alpha = std::min(IGS_MAX_ALPHA, alpha_raw);
@@ -1253,7 +1379,7 @@ inline void rasterize_backward_cpu_mirror(
                             float dx = float(px) - s.mean_x;
                             float dy = float(py) - s.mean_y;
                             float power = -0.5f * (s.conic_a * dx * dx + 2.0f * s.conic_b * dx * dy + s.conic_c * dy * dy);
-                            if (power > 0.0f || power < -5.55f) continue;
+                            if (power > 0.0f || power < IGS_MIN_POWER_CUTOFF) continue;
                             float g_val = igs_fast_exp_power(power);
                             float alpha_raw = s.opacity * g_val;
                             float alpha = std::min(IGS_MAX_ALPHA, alpha_raw);

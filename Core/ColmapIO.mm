@@ -196,10 +196,7 @@ bool read_points3d_bin(const fs::path& path, std::vector<ColmapPoint3D>& out) {
     if (!ifs) return false;
     uint64_t num_pts = 0;
     ifs.read(reinterpret_cast<char*>(&num_pts), sizeof(num_pts));
-    std::vector<ColmapPoint3D> all_pts;
-    std::vector<ColmapPoint3D> clean_pts;
-    all_pts.reserve(size_t(num_pts));
-    clean_pts.reserve(size_t(num_pts));
+    out.reserve(size_t(num_pts));
     for (uint64_t i = 0; i < num_pts; ++i) {
         uint64_t pt_id = 0;
         double xyz[3] = {};
@@ -222,13 +219,8 @@ bool read_points3d_bin(const fs::path& path, std::vector<ColmapPoint3D>& out) {
         p.g = float(rgb[1]) / 255.0f;
         p.b = float(rgb[2]) / 255.0f;
         p.init_log_scale = -3.5f;
-        all_pts.push_back(p);
-        // Keep valid sparse background walls/sky (track_len>=2, low reproj error) while stripping mid-air outliers
-        if (std::isfinite(err) && ((track_len >= 3ull && err <= 4.0) || (track_len == 2ull && err <= 2.0))) {
-            clean_pts.push_back(p);
-        }
+        out.push_back(p);
     }
-    out = (clean_pts.size() >= 4000u) ? std::move(clean_pts) : std::move(all_pts);
     return true;
 }
 
@@ -389,8 +381,10 @@ void sort_morton_and_estimate_point_scales(
     const float scene_center[3],
     float scene_extent)
 {
+    (void)scene_center;
+    (void)scene_extent;
     if (pts.size() < 4) return;
-    sort_points_morton3d(pts);
+    sort_points_morton63(pts);
 
     const size_t n = pts.size();
     std::vector<uint32_t> indices(n);
@@ -398,28 +392,31 @@ void sort_morton_and_estimate_point_scales(
     std::vector<KdFlatNode> nodes(n);
     build_kd_subtree(pts, indices, nodes, 0u, n);
 
-    const float min_d = std::max(1e-4f, scene_extent * 1e-4f);
+    // Exact official InstantGS initialization (storage_kernels.cu createFromPcdCUDA):
+    // scale = log(sqrt(max(mean_d2, 1e-7f))) with NO distance clamping!
+    constexpr float kMinDist2 = 1e-7f;
     for (size_t i = 0; i < n; ++i) {
         float best1 = 1e30f, best2 = 1e30f, best3 = 1e30f;
         query_kd_3nn(pts, nodes, 0u, n, uint32_t(i), pts[i], best1, best2, best3);
 
-        float dist_sum = 0.0f;
+        float dist2_sum = 0.0f;
         int   cnt = 0;
-        if (best1 < 1e29f) { dist_sum += best1; ++cnt; }
-        if (best2 < 1e29f) { dist_sum += best2; ++cnt; }
-        if (best3 < 1e29f) { dist_sum += best3; ++cnt; }
-        const float mean_dist = (cnt > 0) ? std::sqrt(dist_sum / float(cnt)) : min_d;
-
-        const float dxc = pts[i].x - scene_center[0];
-        const float dyc = pts[i].y - scene_center[1];
-        const float dzc = pts[i].z - scene_center[2];
-        const float r_c = std::sqrt(dxc * dxc + dyc * dyc + dzc * dzc);
-        const float max_d = (r_c <= scene_extent)
-            ? std::max(0.01f, 0.025f * scene_extent)
-            : std::max(0.01f, 0.035f * r_c);
-
-        pts[i].init_log_scale = std::log(std::clamp(mean_dist, min_d, max_d));
+        if (best1 < 1e29f) { dist2_sum += best1; ++cnt; }
+        if (best2 < 1e29f) { dist2_sum += best2; ++cnt; }
+        if (best3 < 1e29f) { dist2_sum += best3; ++cnt; }
+        const float mean_d2 = (cnt > 0) ? (dist2_sum / float(cnt)) : kMinDist2;
+        pts[i].init_log_scale = std::log(std::sqrt(std::max(mean_d2, kMinDist2)));
     }
+}
+
+IGSCameraParams scale_camera_min16(const IGSCameraParams& base, float factor) {
+    IGSCameraParams c = scale_camera_pyramid(base, factor);
+    if (c.width < 16u || c.height < 16u) {
+        float up = std::max(16.0f / float(std::max(1u, base.width)),
+                            16.0f / float(std::max(1u, base.height)));
+        c = scale_camera_pyramid(base, std::min(1.0f, std::max(factor, up)));
+    }
+    return c;
 }
 
 #if defined(__APPLE__)
@@ -606,7 +603,7 @@ bool load_colmap_dataset(
         base.cy      = rc.cy - 0.5f;
         base.tan_fovx = float(rc.width) / (2.0f * std::max(1.0f, rc.fx));
         base.tan_fovy = float(rc.height) / (2.0f * std::max(1.0f, rc.fy));
-        base.z_near  = 0.3f;
+        base.z_near  = IGS_NEAR_PLANE;
         base.z_far   = 2000.0f;
         base.tiles_x = (base.width + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
         base.tiles_y = (base.height + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
@@ -615,9 +612,10 @@ bool load_colmap_dataset(
         frame.image_name = im.name;
         frame.image_path = (images_dir / im.name).string();
         frame.is_eval_holdout = (eval_split && (i % 8u == 0u));
-        frame.pyramid_cams[2] = base;
-        frame.pyramid_cams[1] = scale_camera_pyramid(base, 0.5f);
-        frame.pyramid_cams[0] = scale_camera_pyramid(base, 0.25f);
+        frame.pyramid_cams[3] = base;
+        frame.pyramid_cams[2] = scale_camera_min16(base, 0.5f);
+        frame.pyramid_cams[1] = scale_camera_min16(base, 0.25f);
+        frame.pyramid_cams[0] = scale_camera_min16(base, 0.125f);
 
         if (frame.is_eval_holdout) {
             out_dataset.eval_indices.push_back(uint32_t(i));
@@ -655,12 +653,12 @@ bool load_colmap_dataset(
     dispatch_apply(num_frames, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
         ColmapFrame& fr = frames_ptr[idx];
         uint32_t dec_w = 0, dec_h = 0;
-        if (!decode_image_apple_imageio(fr.image_path, max_image_dim, fr.pyramid_rgb[2], dec_w, dec_h)) {
+        if (!decode_image_apple_imageio(fr.image_path, max_image_dim, fr.pyramid_rgb[3], dec_w, dec_h)) {
             decode_failed = true;
             return;
         }
         // Rescale exact (fx, fy, cx, cy) if actual decoded image differs from COLMAP camera resolution
-        IGSCameraParams full_cam = fr.pyramid_cams[2];
+        IGSCameraParams full_cam = fr.pyramid_cams[3];
         if (dec_w != full_cam.width || dec_h != full_cam.height) {
             float sx = float(dec_w) / float(full_cam.width);
             float sy = float(dec_h) / float(full_cam.height);
@@ -674,13 +672,18 @@ bool load_colmap_dataset(
             full_cam.tan_fovy = float(dec_h) / (2.0f * std::max(1.0f, full_cam.fy));
             full_cam.tiles_x  = (dec_w + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
             full_cam.tiles_y  = (dec_h + IGS_TILE_SIZE - 1u) / IGS_TILE_SIZE;
-            fr.pyramid_cams[2] = full_cam;
+            fr.pyramid_cams[3] = full_cam;
         }
-        fr.pyramid_cams[1] = scale_camera_pyramid(full_cam, 0.5f);
-        fr.pyramid_cams[0] = scale_camera_pyramid(full_cam, 0.25f);
+        fr.pyramid_cams[2] = scale_camera_min16(full_cam, 0.5f);
+        fr.pyramid_cams[1] = scale_camera_min16(full_cam, 0.25f);
+        fr.pyramid_cams[0] = scale_camera_min16(full_cam, 0.125f);
 
         box_downsample_rgb(
-            fr.pyramid_rgb[2], full_cam.width, full_cam.height,
+            fr.pyramid_rgb[3], full_cam.width, full_cam.height,
+            fr.pyramid_cams[2].width, fr.pyramid_cams[2].height,
+            fr.pyramid_rgb[2]);
+        box_downsample_rgb(
+            fr.pyramid_rgb[2], fr.pyramid_cams[2].width, fr.pyramid_cams[2].height,
             fr.pyramid_cams[1].width, fr.pyramid_cams[1].height,
             fr.pyramid_rgb[1]);
         box_downsample_rgb(

@@ -22,9 +22,9 @@ struct ColmapFrame {
     std::string image_path;
     bool is_eval_holdout = false;
 
-    // 3-level progressive pyramid: [0] = 1/4x, [1] = 1/2x, [2] = 1x full resolution
-    std::array<IGSCameraParams, 3> pyramid_cams{};
-    std::array<std::vector<float>, 3> pyramid_rgb{}; // [H * W * 3] linear/sRGB [0, 1]
+    // 4-level progressive pyramid: [0]=1/8x, [1]=1/4x, [2]=1/2x, [3]=1x full resolution
+    std::array<IGSCameraParams, 4> pyramid_cams{};
+    std::array<std::vector<float>, 4> pyramid_rgb{}; // [H * W * 3] sRGB [0, 1]
 };
 
 struct ColmapDataset {

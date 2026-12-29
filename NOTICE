@@ -1,7 +1,30 @@
 InstantGS-Metal
 Copyright 2026 InstantGS-Metal Contributors
 
-This independent Apple Silicon implementation is licensed under Apache-2.0.
+This Apple Silicon Metal implementation is licensed under Apache-2.0.
+
+Upstream Apache-2.0 Algorithm Attribution
+
+Core training algorithms in this repository are ported to C++20 and Metal 3.1
+from the official InstantGS implementation (Apache-2.0 license):
+https://github.com/jonggul2/InstantGS
+
+Ported components include:
+- 6-face bounding-box grid initialization and exact 3-NN scale initialization
+- 63-bit Morton reordering and 4-level resolution pyramid schedule
+- Multiscale structure tensor and 3x3x3 anisotropic spatial probes
+- Anti-aliased Mip opacity compensation and tight ellipse-slice tile walk
+- Fused 3x3 L1 + D-SSIM + L2 loss
+- AbsGS positional gradients and SH-to-position backward propagation
+- Multi-view gradient accumulation, Sparse Adam with global-step bias
+  correction, opacity entropy penalty, scale regularization, and tail EMA
+- Long-axis consistency splitting, structure-tensor anisotropic splitting,
+  optimizer-based quantile pruning, opacity ceiling, and opacity decay
+
+Metal-specific adaptations retain FP32 Adam moments, 32-Gaussian Block-INT8
+AC SH quantization (FP8 E5M3 ceiling scales + PCG32 stochastic rounding),
+and host unified-memory (UMA) density compaction. No CUDA or PyTorch runtime
+dependencies are required by the native engine.
 
 Research references
 
