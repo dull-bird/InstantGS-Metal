@@ -26,7 +26,7 @@ struct TrainerView: View {
                             .scaledToFit()
                             .clipShape(RoundedRectangle(cornerRadius: 16))
                     } else {
-                        Text("Live Metal 3.1 Training Preview")
+                        Text(captureSession.isReady ? "Start training to see a preview." : "Capture a scene first.")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -49,10 +49,10 @@ struct TrainerView: View {
                 .padding(.horizontal)
 
                 Form {
-                    Picker("Metal 3.1 Backward", selection: $selectedBackend) {
-                        Text("simdgroup_matrix 8x8").tag(UInt32(0))
-                        Text("simd_butterfly XOR").tag(UInt32(1))
-                        Text("Naive Atomic").tag(UInt32(2))
+                    Picker("Backward kernel", selection: $selectedBackend) {
+                        Text("Matrix").tag(UInt32(0))
+                        Text("Butterfly").tag(UInt32(1))
+                        Text("Atomic").tag(UInt32(2))
                     }
                     .onChange(of: selectedBackend) { _, val in
                         if let h = captureSession.engineHandle {
@@ -70,13 +70,13 @@ struct TrainerView: View {
                 .frame(maxHeight: 170)
 
                 HStack(spacing: 14) {
-                    Button(isTraining ? "Pause" : "Train On-Device") {
+                    Button(isTraining ? "Pause" : "Train") {
                         toggleTraining()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(captureSession.keyframeCount == 0)
+                    .disabled(!captureSession.isReady || stats.current_iteration >= stats.total_iterations)
 
-                    Button("Open 120Hz 3D Viewer") {
+                    Button("View in 3D") {
                         isTraining = false
                         activeTab = 2
                     }
@@ -86,8 +86,9 @@ struct TrainerView: View {
 
                 Spacer()
             }
-            .navigationTitle("On-Device Trainer")
-            .onAppear { pullStats() }
+            .navigationTitle("Train")
+            .onAppear { pullStats(); previewImage = nil }
+            .onDisappear { isTraining = false }
         }
     }
 
@@ -112,7 +113,11 @@ struct TrainerView: View {
                     isTraining = false
                     break
                 }
-                _ = igs_engine_train_steps(h, 12)
+                let remaining = s.total_iterations - s.current_iteration
+                guard igs_engine_train_steps(h, min(12, remaining)) else {
+                    isTraining = false
+                    return
+                }
                 igs_engine_get_stats(h, &s)
                 stats = s
                 updatePreviewFrame(handle: h)

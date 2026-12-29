@@ -106,9 +106,18 @@ if(APPLE)
     add_executable(InstantGSViewer MACOSX_BUNDLE
         Apps/MacViewer/MacViewerApp.swift
         Apps/MacViewer/MetalView.swift
+        Apps/MacViewer/VideoImport.swift
+        Apps/Shared/FramePresenter.swift
         "${IGS_METALLIB}"
     )
-    add_dependencies(InstantGSViewer instantgs_metallib)
+    add_dependencies(InstantGSViewer instantgs_metallib instantgs-metal)
+    add_custom_command(TARGET InstantGSViewer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:instantgs-metal>
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/setup_video.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/video_to_3dgs.py"
+            "$<TARGET_BUNDLE_DIR:InstantGSViewer>/Contents/Resources/"
+        VERBATIM)
     set_source_files_properties("${IGS_METALLIB}" PROPERTIES
         MACOSX_PACKAGE_LOCATION "Resources"
     )

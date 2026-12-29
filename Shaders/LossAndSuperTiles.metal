@@ -503,7 +503,7 @@ kernel void kSelectActiveSuperTilesForView(
     threadgroup float       tg_sg_max[8];
     threadgroup float       tg_min_ema;
     threadgroup float       tg_inv_span;
-    threadgroup uint32_t    tg_chosen_bin;
+    threadgroup atomic_uint tg_chosen_bin;
     threadgroup atomic_int  tg_tie_quota;
     threadgroup atomic_uint tg_active_cnt;
 
@@ -573,12 +573,12 @@ kernel void kSelectActiveSuperTilesForView(
                 }
                 acc += h;
             }
-            tg_chosen_bin = c_bin;
+            atomic_store_explicit(&tg_chosen_bin, c_bin, memory_order_relaxed);
             atomic_store_explicit(&tg_tie_quota, int32_t(exploit_keep - acc), memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint32_t c_bin = tg_chosen_bin;
+        uint32_t c_bin = atomic_load_explicit(&tg_chosen_bin, memory_order_relaxed);
         for (uint32_t i = tid; i < num_st; i += 256u) {
             uint32_t b = (inv_span > 0.0f) ? min(255u, uint32_t(max(0.0f, ema_view[i] - mn) * inv_span)) : 255u;
             bool take = false;
@@ -622,12 +622,12 @@ kernel void kSelectActiveSuperTilesForView(
                 }
                 acc += h;
             }
-            tg_chosen_bin = c_bin;
+            atomic_store_explicit(&tg_chosen_bin, c_bin, memory_order_relaxed);
             atomic_store_explicit(&tg_tie_quota, int32_t(audit_keep - acc), memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint32_t c_bin = tg_chosen_bin;
+        uint32_t c_bin = atomic_load_explicit(&tg_chosen_bin, memory_order_relaxed);
         for (uint32_t i = tid; i < num_st; i += 256u) {
             uint32_t anchor_tid = ((i / st_x) * 2u) * cam.tiles_x + ((i % st_x) * 2u);
             if (!igs_is_tile_active(active_tile_bits, anchor_tid, true)) {

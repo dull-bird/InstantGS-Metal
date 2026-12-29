@@ -31,3 +31,15 @@ Benchmark references
 
 Only numerical benchmark results are included. Datasets and scene renders
 are excluded from this release.
+
+Optional video reconstruction
+
+Depth Anything 3: Recovering the Visual Space from Any Views (2025).
+https://github.com/ByteDance-Seed/Depth-Anything-3
+https://huggingface.co/depth-anything/DA3-SMALL
+The installer retrieves the source and DA3-Small weights separately.
+
+GLUEMAP: Global Structure-from-Motion Meets Feedforward Reconstruction.
+Linfei Pan, Johannes Lutz Schoenberger and Marc Pollefeys, CVPR 2026.
+https://github.com/colmap/gluemap
+The viewer imports reconstruction files. No GLUEMAP code or weights are included.

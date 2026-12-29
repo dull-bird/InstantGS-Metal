@@ -21,6 +21,7 @@ targets:
       - path: .
         excludes:
           - project.yml
+      - path: ../Shared
       - path: ../../Shaders
       - path: ../../Core
         excludes:

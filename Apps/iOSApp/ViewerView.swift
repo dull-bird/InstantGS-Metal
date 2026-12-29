@@ -61,7 +61,7 @@ struct iOSSplatMTKView: UIViewRepresentable {
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
         view.device = MTLCreateSystemDefaultDevice()
-        view.colorPixelFormat = .rgba8Unorm
+        view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = false
         view.preferredFramesPerSecond = 120
         view.delegate = context.coordinator
@@ -80,6 +80,7 @@ struct iOSSplatMTKView: UIViewRepresentable {
     final class Coordinator: NSObject, MTKViewDelegate {
         var parent: iOSSplatMTKView
         private var rgbaBuf: [UInt8] = []
+        private var presenter: FramePresenter?
         private var lastPan: CGPoint = .zero
 
         init(parent: iOSSplatMTKView) {
@@ -109,8 +110,9 @@ struct iOSSplatMTKView: UIViewRepresentable {
                   let drawable = view.currentDrawable else { return }
 
             let tex = drawable.texture
-            let w = UInt32(max(16, tex.width))
-            let h = UInt32(max(16, tex.height))
+            guard tex.width >= 16, tex.height >= 16 else { return }
+            let w = UInt32(tex.width)
+            let h = UInt32(tex.height)
             let needed = Int(w * h * 4)
             if rgbaBuf.count != needed {
                 rgbaBuf = [UInt8](repeating: 0, count: needed)
@@ -121,23 +123,9 @@ struct iOSSplatMTKView: UIViewRepresentable {
                 guard let base = ptr.baseAddress else { return false }
                 return igs_engine_render_rgba8(handle, &cam, 0.04, 0.05, 0.07, base)
             }
-            if ok {
-                rgbaBuf.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    tex.replace(
-                        region: MTLRegionMake2D(0, 0, Int(w), Int(h)),
-                        mipmapLevel: 0,
-                        withBytes: base,
-                        bytesPerRow: Int(w) * 4
-                    )
-                }
-            }
-
-            if let q = view.device?.makeCommandQueue(),
-               let cb = q.makeCommandBuffer() {
-                cb.present(drawable)
-                cb.commit()
-            }
+            guard ok else { return }
+            if presenter == nil { presenter = FramePresenter(view.device) }
+            presenter?.present(rgbaBuf, on: drawable)
         }
     }
 }
@@ -149,30 +137,37 @@ struct ViewerView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottom) {
-                iOSSplatMTKView(engineHandle: captureSession.engineHandle, orbit: orbit)
-                    .ignoresSafeArea(edges: .bottom)
+            Group {
+                if !captureSession.isReady {
+                    ContentUnavailableView("No Scene", systemImage: "cube.transparent", description: Text("Finish a capture to view and share the result."))
+                } else {
+                    ZStack(alignment: .bottom) {
+                        iOSSplatMTKView(engineHandle: captureSession.engineHandle, orbit: orbit)
+                            .ignoresSafeArea(edges: .bottom)
 
-                HStack(spacing: 12) {
-                    Button("Export .ply") { exportFile(asSplat: false) }
-                        .buttonStyle(.borderedProminent)
-                    Button("Export .splat") { exportFile(asSplat: true) }
-                        .buttonStyle(.bordered)
-                    if let url = exportedURL {
-                        ShareLink(item: url) {
-                            Label("Share", systemImage: "square.and.arrow.up")
+                        HStack(spacing: 12) {
+                            Button("Export .ply") { exportFile(asSplat: false) }
+                                .buttonStyle(.borderedProminent)
+                            Button("Export .splat") { exportFile(asSplat: true) }
+                                .buttonStyle(.bordered)
+                            if let url = exportedURL {
+                                ShareLink(item: url) {
+                                    Label("Share", systemImage: "square.and.arrow.up")
+                                }
+                                .buttonStyle(.bordered)
+                            }
                         }
-                        .buttonStyle(.bordered)
+                        .padding(12)
+                        .background(.ultraThinMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(.bottom, 20)
                     }
                 }
-                .padding(12)
-                .background(.ultraThinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .padding(.bottom, 20)
             }
-            .navigationTitle("120Hz Splat Viewer")
+            .navigationTitle("3D Viewer")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
+                exportedURL = nil
                 if let h = captureSession.engineHandle {
                     var s = IGSEngineStatsC()
                     igs_engine_get_stats(h, &s)

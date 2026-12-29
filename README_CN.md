@@ -2,11 +2,26 @@
 
 [English](README.md) · [M6 实测数据](benchmarks/m6.csv) · [Apache 2.0](LICENSE)
 
-从 COLMAP 场景训练三维高斯模型，在 SwiftUI 查看器里检查结果，并导出 `.ply` 或 `.splat`。本项目参考 [InstantGS 论文](https://arxiv.org/abs/2612.29510)，用 C++20、Objective-C++ 和 Metal 3.1 独立实现训练与渲染。
+从视频或已重建的场景训练三维高斯模型，在 SwiftUI 查看器里检查结果，并导出 `.ply` 或 `.splat`。本项目参考 [InstantGS 论文](https://arxiv.org/abs/2612.29510)，用 C++20、Objective-C++ 和 Metal 3.1 独立实现训练与渲染。
 
 **macOS 14+ 和 Apple Silicon** — 命令行训练与 Metal 管线已在 Apple M6 上实测。查看器在支持的屏幕上请求 120 Hz 刷新率，实际显示帧率取决于场景与屏幕。
 
-**iOS 17+** — 已提供 [App 源码和 XcodeGen 配置](Apps/iOSApp)。基于 iPhoneOS SDK 的框架构建和 Swift 类型检查已通过。完整 App 仍待 iPhone 真机编译、安装、采集验证与性能实测。
+**iOS 17+** — 已提供 [App 源码和 XcodeGen 配置](Apps/iOSApp)。iPhoneOS 框架、Swift 类型检查和完整 App 的无签名 Release 构建均已通过。签名安装、采集和性能仍待 iPhone 真机验证。
+
+## 从视频开始
+
+以下功能在 `main` 分支提供。使用带 Metal 工具链的 Xcode。在仓库根目录执行以下命令。
+
+```sh
+make
+open build/InstantGSViewer.app
+```
+
+1. **导入视频**。把短视频拖入窗口，或点 **Import Video…**。拍摄时围绕静止物体缓慢移动，避免原地旋转。首次设置需要 [uv](https://docs.astral.sh/uv/) 和 [FFmpeg](https://ffmpeg.org/)，确认后下载 Python 依赖、DA3 源码和约 137 MB 的 [DA3-Small 权重](https://huggingface.co/depth-anything/DA3-SMALL)（Apache-2.0）。视频在本机处理，无需安装或运行 COLMAP。
+2. **查看结果**。训练结束后从第一帧的相机位置打开模型。拖动旋转，右键拖动平移，滚轮缩放。点 **Show in Finder** 在 `Movies/InstantGS` 查看模型、预览图与耗时记录。
+3. **已有重建结果**。用 **Open Scene…** 选择含 `images/` 和 `sparse/0/` 的目录，再点 **Train**。若 [ETH Zürich GLUEMAP](https://github.com/colmap/gluemap) 的模型和照片分开存放，选择 **Open → Import GLUEMAP Result…**，先选模型目录，再选照片目录。GLUEMAP 官方推理依赖 CUDA，Mac 端仅导入结果。
+
+**M6 视频测试**。用 Truck 前 60 张图像合成 5 秒视频，仅输入 RGB，抽取 12 帧，在 504×280 下用 99,996 个彩色点训练 100 步。预热后独立运行三次，Metal 训练中位数 **0.681 秒**，包含 Python 进程启动和模型导出的总耗时中位数 **4.01 秒**。所有视角都用于训练，预览不代表留出集画质。首次加载可能更慢。[分段数据](benchmarks/video_m6.csv) · [重建方案与 iPhone 签名清单](docs/Reconstruction.md)
 
 ## Apple Silicon 与 Metal 移植对照
 
@@ -34,7 +49,7 @@
 | 一致性测试 | 用 FP64 有限差分核对 CPU 梯度实现，检查 Metal 缓冲区绑定偏移。 | Linux 和 macOS 宿主测试通过，M6 管线初始化通过。 | [test_fp64_parity.mm](Tests/test_fp64_parity.mm)、[InstantGSMath.hpp](Core/InstantGSMath.hpp) |
 | iOS 采集与训练 | 转换 ARKit 相机位姿，用 LiDAR 深度初始化点云，提供 SwiftUI 训练和查看界面。 | SDK 框架构建和类型检查通过，iPhone 真机待验。 | [Apps/iOSApp](Apps/iOSApp)、[build_ios_framework.sh](scripts/build_ios_framework.sh) |
 
-## 在 macOS 上运行
+## 在终端训练 COLMAP 场景
 
 安装带 Metal 工具链的 Xcode，准备含 `images/` 和 `sparse/0/` 的 COLMAP 场景，在仓库根目录执行以下命令。
 
@@ -52,7 +67,7 @@ open build/InstantGSViewer.app
 
 Linux 上的 `make test` 只运行宿主 C++20 数学与一致性测试。Metal 训练和查看器需要 Apple 硬件。
 
-## Apple M6 实测
+## Apple M6 已知位姿实测
 
 每个版本均按 4 个场景 × 3 种预设等权计算算术平均值，百分比按各版本均值之比计算。[逐项数据](benchmarks/m6.csv) 覆盖三个版本，旧版记录中没有的字段留空。
 

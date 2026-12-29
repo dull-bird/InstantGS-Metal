@@ -39,7 +39,7 @@ final class ViewerCameraController: ObservableObject {
             -sin(pitch),
             cos(pitch) * cos(yaw)
         )
-        let right = simd_normalize(simd_cross(SIMD3<Float>(0, -1, 0), forward))
+        let right = simd_normalize(simd_cross(forward, SIMD3<Float>(0, -1, 0)))
         let up = SIMD3<Float>(0, -1, 0)
 
         // macOS virtual keyCodes: W=13, S=1, A=0, D=2, Q=12, E=14
@@ -149,7 +149,7 @@ final class InteractiveMTKView: MTKView {
 }
 
 struct MetalSplatView: NSViewRepresentable {
-    let engineHandle: IGSEngineHandle?
+    let engine: ViewerEngine?
     @ObservedObject var cameraController: ViewerCameraController
     @Binding var isTrainingLive: Bool
     let splitMode: UInt32
@@ -164,7 +164,7 @@ struct MetalSplatView: NSViewRepresentable {
     func makeNSView(context: Context) -> InteractiveMTKView {
         let mtkView = InteractiveMTKView()
         mtkView.device = MTLCreateSystemDefaultDevice()
-        mtkView.colorPixelFormat = .rgba8Unorm
+        mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.framebufferOnly = false
         mtkView.preferredFramesPerSecond = 120 // 120Hz ProMotion
         mtkView.isPaused = false
@@ -182,7 +182,7 @@ struct MetalSplatView: NSViewRepresentable {
     final class Coordinator: NSObject, MTKViewDelegate {
         var parent: MetalSplatView
         private var rgbaScratch: [UInt8] = []
-        private var presentQueue: MTLCommandQueue? = nil
+        private var presenter: FramePresenter?
         private var lastTimestamp: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
 
         init(parent: MetalSplatView) {
@@ -202,7 +202,7 @@ struct MetalSplatView: NSViewRepresentable {
                 ? instFPS
                 : (0.9 * parent.cameraController.measuredFPS + 0.1 * instFPS)
 
-            guard let handle = parent.engineHandle,
+            guard let handle = parent.engine?.handle,
                   let drawable = view.currentDrawable else {
                 return
             }
@@ -230,8 +230,9 @@ struct MetalSplatView: NSViewRepresentable {
             }
 
             let tex = drawable.texture
-            let w = UInt32(max(32, tex.width))
-            let h = UInt32(max(32, tex.height))
+            guard tex.width >= 16, tex.height >= 16 else { return }
+            let w = UInt32(tex.width)
+            let h = UInt32(tex.height)
             let byteCount = Int(w) * Int(h) * 4
             if rgbaScratch.count != byteCount {
                 rgbaScratch = [UInt8](repeating: 0, count: byteCount)
@@ -246,26 +247,9 @@ struct MetalSplatView: NSViewRepresentable {
                 )
             }
 
-            if ok {
-                rgbaScratch.withUnsafeBytes { raw in
-                    guard let ptr = raw.baseAddress else { return }
-                    tex.replace(
-                        region: MTLRegionMake2D(0, 0, Int(w), Int(h)),
-                        mipmapLevel: 0,
-                        withBytes: ptr,
-                        bytesPerRow: Int(w) * 4
-                    )
-                }
-            }
-
-            if presentQueue == nil {
-                presentQueue = view.device?.makeCommandQueue()
-            }
-            if let queue = presentQueue,
-               let cb = queue.makeCommandBuffer() {
-                cb.present(drawable)
-                cb.commit()
-            }
+            guard ok else { return }
+            if presenter == nil { presenter = FramePresenter(view.device) }
+            presenter?.present(rgbaScratch, on: drawable)
         }
     }
 }

@@ -279,6 +279,10 @@ struct InstantGSEngine::Impl {
                 lib = [device newLibraryWithURL:[NSURL fileURLWithPath:bundle_lib] error:&err];
             }
         }
+        // Xcode app targets compile their Metal sources into default.metallib.
+        if (!lib && [[NSBundle mainBundle] pathForResource:@"default" ofType:@"metallib"]) {
+            lib = [device newDefaultLibrary];
+        }
         if (!lib) {
             NSString* exe_dir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
             NSArray<NSString*>* search_paths = @[

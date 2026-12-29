@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 
 import ARKit
+import AVFoundation
 import CoreImage
 import Foundation
 import simd
@@ -12,7 +13,9 @@ final class ARCaptureSession: NSObject, ObservableObject, ARSessionDelegate {
     @Published var hasLiDAR: Bool = false
     @Published var keyframeCount: Int = 0
     @Published var seededPointCount: Int = 0
-    @Published var trackingStateText: String = "Idle"
+    @Published var isReady = false
+    @Published var cameraDenied = false
+    @Published var trackingStateText = "Move slowly around a stationary subject in good light."
 
     let arSession = ARSession()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -38,8 +41,18 @@ final class ARCaptureSession: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    func startCapture() {
-        guard let h = engineHandle else { return }
+    func startCapture() async {
+        guard let h = engineHandle, ARWorldTrackingConfiguration.isSupported else {
+            trackingStateText = "This device requires AR world tracking and Metal."
+            return
+        }
+        cameraDenied = !(await AVCaptureDevice.requestAccess(for: .video))
+        guard !cameraDenied else {
+            trackingStateText = "Allow camera access in Settings to begin."
+            return
+        }
+        guard !Task.isCancelled, !isCapturing else { return }
+        isReady = false
         igs_engine_clear_capture(h)
         keyframeCount = 0
         seededPointCount = 0
@@ -62,15 +75,23 @@ final class ARCaptureSession: NSObject, ObservableObject, ARSessionDelegate {
     func stopAndFinalizeCapture() -> Bool {
         arSession.pause()
         isCapturing = false
-        guard let h = engineHandle, keyframeCount > 0 else {
-            trackingStateText = "Capture stopped (no keyframes)"
+        guard let h = engineHandle, keyframeCount >= 2 else {
+            trackingStateText = "Capture at least two views from different positions."
             return false
         }
         let ok = igs_engine_finalize_capture(h)
+        isReady = ok
         trackingStateText = ok
             ? "Ready to train (\(keyframeCount) views, \(seededPointCount) LiDAR splats)"
             : "Failed finalizing captured keyframes"
         return ok
+    }
+
+    nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
+        Task { @MainActor in
+            self.isCapturing = false
+            self.trackingStateText = error.localizedDescription
+        }
     }
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {

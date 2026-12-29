@@ -15,7 +15,7 @@ struct InstantGSiOSApp: App {
             TabView(selection: $selectedTab) {
                 ARCaptureScreen(captureSession: captureSession, selectedTab: $selectedTab)
                     .tabItem {
-                        Label("LiDAR Capture", systemImage: "camera.viewfinder")
+                        Label("Capture", systemImage: "camera.viewfinder")
                     }
                     .tag(0)
 
@@ -27,7 +27,7 @@ struct InstantGSiOSApp: App {
 
                 ViewerView(captureSession: captureSession)
                     .tabItem {
-                        Label("3D Viewer", systemImage: "cube.transparent")
+                        Label("Viewer", systemImage: "cube.transparent")
                     }
                     .tag(2)
             }
@@ -51,16 +51,34 @@ struct ARCameraPreviewRepresentable: UIViewRepresentable {
 struct ARCaptureScreen: View {
     @ObservedObject var captureSession: ARCaptureSession
     @Binding var selectedTab: Int
+    @Environment(\.openURL) private var openURL
+    @State private var request: Task<Void, Never>?
+    @State private var confirmReset = false
+
+    private func start() {
+        request = Task {
+            await captureSession.startCapture()
+            request = nil
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            ARCameraPreviewRepresentable(session: captureSession.arSession)
-                .ignoresSafeArea()
+            if captureSession.isCapturing {
+                ARCameraPreviewRepresentable(session: captureSession.arSession).ignoresSafeArea()
+            } else {
+                ContentUnavailableView {
+                    Label(captureSession.isReady ? "Capture Complete" : "Capture a Scene", systemImage: "viewfinder")
+                } description: {
+                    Text("Keep the subject centered as you walk around it. Capture overlapping views from different angles.")
+                }
+                .padding(.bottom, 140)
+            }
 
             VStack(spacing: 12) {
                 HStack {
                     Image(systemName: captureSession.hasLiDAR ? "sensor.tag.radiowaves.forward.fill" : "camera")
-                    Text(captureSession.hasLiDAR ? "ARKit + LiDAR Depth Active" : "ARKit Camera Tracking")
+                    Text(captureSession.hasLiDAR ? "LiDAR available" : "Camera tracking")
                         .font(.caption.weight(.semibold))
                 }
                 Text(captureSession.trackingStateText)
@@ -69,18 +87,27 @@ struct ARCaptureScreen: View {
 
                 HStack(spacing: 16) {
                     if !captureSession.isCapturing {
-                        Button("Start Capture") {
-                            captureSession.startCapture()
+                        if captureSession.cameraDenied {
+                            Button("Settings") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                            }
                         }
+                        Button(captureSession.isReady ? "New Capture" : "Start Capture") {
+                            if captureSession.isReady { confirmReset = true } else { start() }
+                        }
+                        .disabled(request != nil)
                         .buttonStyle(.borderedProminent)
+                        .confirmationDialog("Replace this capture?", isPresented: $confirmReset) {
+                            Button("Replace Capture", role: .destructive) { start() }
+                        } message: { Text("Export your model first if you want to keep it.") }
                     } else {
-                        Button("Finish & Train") {
+                        Button("Finish Capture") {
                             if captureSession.stopAndFinalizeCapture() {
                                 selectedTab = 1
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.green)
+                        .disabled(captureSession.keyframeCount < 2)
                     }
                 }
             }
@@ -89,6 +116,10 @@ struct ARCaptureScreen: View {
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .padding(.bottom, 24)
             .padding(.horizontal, 16)
+        }
+        .onDisappear {
+            request?.cancel()
+            if captureSession.isCapturing { _ = captureSession.stopAndFinalizeCapture() }
         }
     }
 }

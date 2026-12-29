@@ -8,16 +8,29 @@ import UniformTypeIdentifiers
 @main
 struct InstantGSViewerApp: App {
     var body: some Scene {
-        WindowGroup("InstantGS-Metal v3.3 — 120Hz ProMotion Split-Screen Viewer & M6 Hyper") {
+        WindowGroup("InstantGS") {
             MacViewerContentView()
-                .frame(minWidth: 1180, minHeight: 760)
+                .frame(minWidth: 760, minHeight: 520)
         }
+        .defaultSize(width: 1120, height: 740)
     }
+}
+
+final class ViewerEngine {
+    let handle: IGSEngineHandle
+    init?(_ config: IGSEngineConfigC) {
+        var copy = config
+        guard let pointer = igs_engine_create(&copy, nil) else { return nil }
+        handle = pointer
+    }
+    deinit { igs_engine_destroy(handle) }
 }
 
 struct MacViewerContentView: View {
     @StateObject private var cameraController = ViewerCameraController()
-    @State private var engineHandle: IGSEngineHandle? = nil
+    @State private var engine: ViewerEngine?
+    private var engineHandle: IGSEngineHandle? { engine?.handle }
+    @State private var videoFOV: Float?
     @State private var isTrainingLive: Bool = false
     @State private var selectedBackend: UInt32 = 1
     @State private var selectedLossMode: UInt32 = 0
@@ -28,313 +41,277 @@ struct MacViewerContentView: View {
     @State private var didHandleCLIArgs: Bool = false
     @State private var stats: IGSEngineStatsC = IGSEngineStatsC()
     @State private var compStats: IGSComparisonStatsC = IGSComparisonStatsC()
-    @State private var statusBanner: String = "Ready — Open a COLMAP scene or .ply pair for 120Hz Top/Bottom comparison."
+    @State private var statusBanner = ""
+    @State private var sceneName = "InstantGS"
+    @State private var inspector = false
+    @State private var pendingMovie: URL?
+    @State private var askSetup = false
+    @State private var importing = false
+    @StateObject private var video = VideoImport()
+    private var hasModel: Bool { stats.active_gaussians > 0 || compStats.has_snapshot }
+    private var busy: Bool { importing || !video.stage.isEmpty }
 
     var body: some View {
-        HSplitView {
-            // Left Control & Telemetry Sidebar
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("InstantGS-Metal")
-                            .font(.system(size: 21, weight: .bold, design: .rounded))
-                        Text("v3.3")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.cyan.opacity(0.22))
-                            .clipShape(Capsule())
-                    }
-                    Text("Apple Silicon M6 Metal 3.1 + 120Hz Split Compare")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Divider()
-
-                    GroupBox("Scene & Model I/O") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button("Open COLMAP Scene...") { openColmapFolder() }
-                            HStack {
-                                Button("Load Top .ply (A)") { openComparisonPlyFile() }
-                                Button("Load Bot .ply (B)") { openPlyFile() }
-                            }
-                            HStack {
-                                Button("Export .ply") { exportModel(asSplat: false) }
-                                    .disabled(stats.active_gaussians == 0)
-                                Button("Export .splat") { exportModel(asSplat: true) }
-                                    .disabled(stats.active_gaussians == 0)
-                            }
-                        }
-                        .padding(6)
-                    }
-
-                    GroupBox("120Hz Top/Bottom Split Compare") {
-                        VStack(alignment: .leading, spacing: 9) {
-                            Picker("View", selection: $splitMode) {
-                                Text("Full").tag(UInt32(0))
-                                Text("Top/Bot Split").tag(UInt32(1))
-                                Text("Peek Top").tag(UInt32(2))
-                            }
-                            .pickerStyle(.segmented)
-
-                            HStack {
-                                Button("Freeze Top Snapshot") {
-                                    captureManualSnapshot()
-                                }
-                                .disabled(stats.active_gaussians == 0)
-
-                                if compStats.has_snapshot {
-                                    Button("Clear") {
-                                        if let h = engineHandle {
-                                            igs_engine_clear_comparison_snapshot(h)
-                                            refreshStats()
-                                        }
-                                    }
-                                }
-                            }
-
-                            if splitMode != 0 && compStats.has_snapshot {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(String(format: "Horizontal Split Divider: %.0f%%", splitRatio * 100.0))
-                                        .font(.caption)
-                                    Slider(value: $splitRatio, in: 0.20...0.80, step: 0.02)
-                                }
-                            }
-
-                            Stepper("Auto-Snapshot Step: \(autoSnapshotStep)", value: $autoSnapshotStep, in: 10...400, step: 10)
-                                .font(.caption)
-                                .onChange(of: autoSnapshotStep) { _, step in
-                                    if let h = engineHandle {
-                                        igs_engine_set_split_snapshot_step(h, step)
-                                    }
-                                }
-                        }
-                        .padding(6)
-                    }
-
-                    GroupBox("Metal 3.1 M6 Turbo Training") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Button(isTrainingLive ? "Pause Live Training" : "Start Live Training (20-Step Batch)") {
-                                if !isTrainingLive, let h = engineHandle, !compStats.has_snapshot {
-                                    igs_engine_set_split_snapshot_step(h, autoSnapshotStep)
-                                }
-                                isTrainingLive.toggle()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(stats.train_views == 0)
-
-                            Picker("Backward Kernel", selection: $selectedBackend) {
-                                Text("simdgroup_matrix 8x8").tag(UInt32(0))
-                                Text("simd_butterfly XOR").tag(UInt32(1))
-                                Text("Naive Pixel Atomic").tag(UInt32(2))
-                            }
-                            .onChange(of: selectedBackend) { _, val in
-                                if let h = engineHandle { igs_engine_set_backend(h, val) }
-                            }
-
-                            Picker("Loss Mode", selection: $selectedLossMode) {
-                                Text("0.8 L1 + 0.2 D-SSIM").tag(UInt32(0))
-                                Text("Edge-Aware Laplacian").tag(UInt32(1))
-                            }
-                            .onChange(of: selectedLossMode) { _, val in
-                                if let h = engineHandle { igs_engine_set_loss_mode(h, val) }
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(String(format: "Active Super-Tiles: %.0f%%", activeTilesRatio * 100.0))
-                                    .font(.caption)
-                                Slider(value: $activeTilesRatio, in: 0.15...1.0, step: 0.05)
-                                    .onChange(of: activeTilesRatio) { _, val in
-                                        if let h = engineHandle {
-                                            igs_engine_set_active_tiles_ratio(h, Float(val))
-                                        }
-                                    }
-                            }
-
-                            Button("Evaluate Holdout Views") {
-                                runEvaluation()
-                            }
-                            .disabled(stats.train_views == 0)
-                        }
-                        .padding(6)
-                    }
-
-                    GroupBox("Live Telemetry") {
-                        VStack(alignment: .leading, spacing: 5) {
-                            metricRow("Train Time", String(format: "%.2f s (%.2f ms/st)", stats.elapsed_train_sec, stats.ms_per_step))
-                            metricRow("Iteration", "\(stats.current_iteration) / \(stats.total_iterations)")
-                            metricRow("Active Splats", String(format: "%.1f K", Double(stats.active_gaussians) / 1000.0))
-                            metricRow("Views (Tr/Ev)", "\(stats.train_views) / \(stats.eval_views)")
-                            metricRow("Loss", String(format: "%.5f", stats.last_loss))
-                            metricRow("ProMotion FPS", String(format: "%.0f FPS", cameraController.measuredFPS))
-                            if stats.last_eval_psnr > 0 {
-                                metricRow("Eval PSNR", psnrSummaryString())
-                                metricRow("Eval SSIM", String(format: "%.4f", stats.last_eval_ssim))
-                            }
-                        }
-                        .font(.system(.caption, design: .monospaced))
-                        .padding(6)
-                    }
-
-                    Text(statusBanner)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+        ZStack {
+            if busy {
+                VStack(spacing: 14) {
+                    ProgressView()
+                    Text(importing ? "Opening scene…" : video.stage).font(.headline)
+                    if !importing { Button("Cancel") { video.cancel() }.keyboardShortcut(.cancelAction) }
                 }
-                .padding(14)
-            }
-            .frame(minWidth: 300, maxWidth: 340)
-
-            // Right 120Hz Synchronized Metal Viewport + High-Contrast Top/Bottom Stats HUD Overlay
-            ZStack {
-                MetalSplatView(
-                    engineHandle: engineHandle,
-                    cameraController: cameraController,
-                    isTrainingLive: $isTrainingLive,
-                    splitMode: splitMode,
-                    splitRatio: Float(splitRatio),
-                    stepsPerFrame: 20,
-                    onFrameTick: refreshStats
-                )
-
-                // Top & Bottom Synchronized Stats HUD Overlay
-                VStack(spacing: 0) {
-                    // Top Bar: Controls Hint + Top Snapshot HUD Card
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Left-Drag: Orbit  |  Right-Drag: Pan  |  Scroll: Zoom  |  WASD+QE: Fly")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white)
-                            if splitMode != 0 && compStats.has_snapshot {
-                                Text(splitMode == 1
-                                     ? "MODE: TOP/BOTTOM DUAL SYNCED SPLIT (1-Pass Metal)"
-                                     : "MODE: PEEK TOP REGISTERED CURTAIN WIPE (1-Pass Metal)")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.cyan)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color.black.opacity(0.74))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                        Spacer()
-
-                        if splitMode != 0 && compStats.has_snapshot {
-                            topSnapshotHUDCard()
-                        } else {
-                            bottomLiveHUDCard(isCompactFullMode: true)
-                        }
-                    }
-                    .padding(12)
-
-                    Spacer()
-
-                    // Bottom Bar: Live / Final Quality Comparison HUD Card (with +Delta PSNR & 120Hz FPS)
-                    if splitMode != 0 && compStats.has_snapshot {
-                        HStack(alignment: .bottom) {
-                            Text("BOTTOM  ·  LIVE / FINAL QUALITY")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.black.opacity(0.76))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .stroke(Color.green.opacity(0.45), lineWidth: 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
-
-                            Spacer()
-
-                            bottomLiveHUDCard(isCompactFullMode: false)
-                        }
-                        .padding(12)
-                    }
-                }
-                .allowsHitTesting(false)
-            }
-        }
-        .onAppear {
-            ensureEngineInitialized()
-            applyCLIArgumentsIfNeeded()
-        }
-    }
-
-    @ViewBuilder
-    private func topSnapshotHUDCard() -> some View {
-        let lbl = snapshotLabelString(compStats)
-        VStack(alignment: .trailing, spacing: 4) {
-            HStack(spacing: 6) {
-                Text("TOP · FROZEN SNAPSHOT")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.cyan)
-                Text("[\(lbl)]")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.9))
-            }
-            if compStats.psnr_db > 0 {
-                Text(String(format: "PSNR %.2f dB  |  SSIM %.4f", compStats.psnr_db, compStats.ssim))
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
+            } else if hasModel {
+                viewport
             } else {
-                Text("PSNR --.-- dB  |  SSIM -.----")
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.75))
+                ContentUnavailableView {
+                    Label("Create a 3D Scene", systemImage: "cube.transparent")
+                } description: {
+                    Text("Choose a short video of a stationary subject. Move around it slowly and keep it in view.")
+                        .frame(maxWidth: 340)
+                } actions: {
+                    Button("Import Video…", systemImage: "film", action: chooseMovie)
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                    HStack {
+                        Button("Open Scene…", action: openColmapFolder)
+                        Button("Open PLY…", action: openPlyFile)
+                    }
+                    Text("Or drop a video, reconstruction folder or PLY file here.")
+                        .foregroundStyle(.secondary).font(.callout)
+                }
             }
-            Text(String(format: "Train %.2f s (%.2f ms/step)  |  %.1fK splats  |  %u views",
-                        compStats.train_sec, compStats.ms_per_step,
-                        Double(compStats.splats) / 1000.0, compStats.views))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.86))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.78))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .stroke(Color.cyan.opacity(0.55), lineWidth: 1.2)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle(sceneName)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !busy, let url = urls.first, url.isFileURL else { return false }
+            if url.hasDirectoryPath { load(url, scene: true) }
+            else if url.pathExtension.lowercased() == "ply" { load(url, scene: false) }
+            else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true { importMovie(url) }
+            else { return false }
+            return true
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !statusBanner.isEmpty && !busy {
+                HStack {
+                    Text(statusBanner).lineLimit(2).textSelection(.enabled)
+                    Spacer()
+                    if let result = video.result {
+                        Button("Show in Finder") { NSWorkspace.shared.open(result) }
+                    }
+                }
+                .font(.callout).padding(.horizontal).padding(.vertical, 8).background(.bar)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu("Open", systemImage: "folder") {
+                    Button("Import Video…", action: chooseMovie).keyboardShortcut("i")
+                    Button("Open Scene…", action: openColmapFolder).keyboardShortcut("o")
+                    Button("Import GLUEMAP Result…", action: openReconstruction)
+                    Button("Open PLY…", action: openPlyFile)
+                    Button("Open Comparison PLY…", action: openComparisonPlyFile).disabled(!hasModel)
+                }.disabled(busy)
+            }
+            if hasModel && !busy {
+                ToolbarItemGroup {
+                    if stats.train_views > 0 {
+                        Button(isTrainingLive ? "Pause" : "Train", systemImage: isTrainingLive ? "pause.fill" : "play.fill") {
+                            statusBanner = ""
+                            isTrainingLive.toggle()
+                        }.disabled(stats.current_iteration >= stats.total_iterations)
+                    }
+                    Button("Reset Camera", systemImage: "scope", action: resetCamera)
+                        .help("Return to the starting viewpoint")
+                    Menu("Export", systemImage: "square.and.arrow.up") {
+                        Button("Save PLY…") { exportModel(asSplat: false) }
+                        Button("Save SPLAT…") { exportModel(asSplat: true) }
+                    }
+                    Button("Inspector", systemImage: "sidebar.right") { inspector.toggle() }
+                }
+            }
+        }
+        .inspector(isPresented: $inspector) {
+            controls.inspectorColumnWidth(min: 260, ideal: 300, max: 380)
+                .disabled(busy || !hasModel)
+        }
+        .alert("Set Up Video Import?", isPresented: $askSetup) {
+            Button("Set Up and Import") { if let url = pendingMovie { runVideo(url) } }
+            Button("Cancel", role: .cancel) { pendingMovie = nil }
+        } message: {
+            Text("Requires uv and FFmpeg. Downloads Python packages, the DA3 code and a 137 MB DA3-Small model once. Your video stays on this Mac. Results go to Movies/InstantGS.")
+        }
+        .alert("Couldn’t Open Scene", isPresented: Binding(get: { video.problem != nil }, set: { if !$0 { video.problem = nil } })) {
+            if let log = video.log { Button("Show Log") { NSWorkspace.shared.open(log) } }
+            Button("OK", role: .cancel) {}
+        } message: { Text(video.problem ?? "") }
+        .onAppear {
+            if CommandLine.arguments.contains(where: { ["--scene", "--ply", "--ply-a", "--ply-b"].contains($0) }) {
+                ensureEngineInitialized()
+                applyCLIArgumentsIfNeeded()
+            }
+            if hasModel { sceneName = "InstantGS"; inspector = true }
+        }
+        .onDisappear {
+            video.cancel()
+            isTrainingLive = false
+        }
     }
 
-    @ViewBuilder
-    private func bottomLiveHUDCard(isCompactFullMode: Bool) -> some View {
-        let totalViews = stats.train_views + stats.eval_views
-        VStack(alignment: .trailing, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(isCompactFullMode ? "LIVE TELEMETRY HUD" : "INIT -> FINAL QUALITY DELTA")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.green)
-                Text(String(format: "%.0f FPS", cameraController.measuredFPS))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color.green)
-                    .clipShape(Capsule())
+    private var viewport: some View {
+        MetalSplatView(engine: engine, cameraController: cameraController,
+                       isTrainingLive: $isTrainingLive, splitMode: splitMode,
+                       splitRatio: Float(splitRatio), stepsPerFrame: 20, onFrameTick: refreshStats)
+            .overlay(alignment: .topLeading) {
+                if splitMode != 0 && compStats.has_snapshot {
+                    Text(snapshotLabelString(compStats)).padding(8).background(.regularMaterial, in: Capsule()).padding()
+                }
             }
-            Text("PSNR: \(psnrSummaryString())  |  SSIM: \(ssimSummaryString())")
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white)
-            Text(String(format: "Train %.2f s (%.2f ms/step)  |  %.1fK splats  |  %u views",
-                        stats.elapsed_train_sec, stats.ms_per_step,
-                        Double(stats.active_gaussians) / 1000.0, totalViews))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.88))
+            .overlay(alignment: .bottom) {
+                if isTrainingLive {
+                    ProgressView(value: Double(stats.current_iteration), total: Double(max(1, stats.total_iterations))) {
+                        Text("Training · \(stats.current_iteration) of \(stats.total_iterations)").monospacedDigit()
+                    }.frame(maxWidth: 280).padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)).padding()
+                }
+            }
+    }
+
+    private var controls: some View {
+        Form {
+            Section("Scene") {
+                LabeledContent("Gaussians", value: stats.active_gaussians.formatted())
+                LabeledContent("Viewer", value: String(format: "%.0f fps", cameraController.measuredFPS))
+                if stats.train_views > 0 {
+                    LabeledContent("Training views", value: stats.train_views.formatted())
+                    LabeledContent("Held-out views", value: stats.eval_views.formatted())
+                    LabeledContent("Step", value: "\(stats.current_iteration) / \(stats.total_iterations)")
+                    LabeledContent("Time", value: String(format: "%.2f s · %.2f ms/step", stats.elapsed_train_sec, stats.ms_per_step))
+                    LabeledContent("Loss", value: String(format: "%.5f", stats.last_loss))
+                    if stats.last_eval_psnr > 0 {
+                        LabeledContent("PSNR", value: psnrSummaryString())
+                        LabeledContent("SSIM", value: ssimSummaryString())
+                    }
+                    Button("Evaluate Held-Out Views", action: runEvaluation)
+                        .disabled(isTrainingLive || stats.eval_views == 0)
+                }
+            }
+            Section("Compare") {
+                Button("Save Snapshot", action: captureManualSnapshot)
+                Button("Open Comparison PLY…", action: openComparisonPlyFile)
+                if compStats.has_snapshot {
+                    Picker("View", selection: $splitMode) {
+                        Text("Full").tag(UInt32(0))
+                        Text("Split").tag(UInt32(1))
+                        Text("Wipe").tag(UInt32(2))
+                    }.pickerStyle(.segmented)
+                    if splitMode != 0 { Slider(value: $splitRatio, in: 0.2...0.8) { Text("Divider") } }
+                    Button("Clear Comparison") {
+                        if let h = engineHandle { igs_engine_clear_comparison_snapshot(h); refreshStats() }
+                    }
+                }
+            }
+            if stats.train_views > 0 {
+                DisclosureGroup("Training Settings") {
+                    Picker("Backward kernel", selection: $selectedBackend) {
+                        Text("Matrix").tag(UInt32(0))
+                        Text("Butterfly").tag(UInt32(1))
+                        Text("Atomic").tag(UInt32(2))
+                    }.onChange(of: selectedBackend) { _, value in
+                        if let h = engineHandle { igs_engine_set_backend(h, value) }
+                    }
+                    Picker("Loss", selection: $selectedLossMode) {
+                        Text("Standard").tag(UInt32(0))
+                        Text("Edge-aware").tag(UInt32(1))
+                    }.onChange(of: selectedLossMode) { _, value in
+                        if let h = engineHandle { igs_engine_set_loss_mode(h, value) }
+                    }
+                    Slider(value: $activeTilesRatio, in: 0.15...1, step: 0.05) { Text("Tiles \(Int(activeTilesRatio * 100))%") }
+                        .onChange(of: activeTilesRatio) { _, value in
+                            if let h = engineHandle { igs_engine_set_active_tiles_ratio(h, Float(value)) }
+                        }
+                    Stepper("Snapshot at step \(autoSnapshotStep)", value: $autoSnapshotStep, in: 10...400, step: 10)
+                        .onChange(of: autoSnapshotStep) { _, step in
+                            if let h = engineHandle { igs_engine_set_split_snapshot_step(h, step) }
+                        }
+                }
+            }
+            Section("Navigation") {
+                Text("Drag to orbit. Right-drag to pan. Scroll to zoom. Use W, A, S, D, Q and E to move.")
+                    .foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).monospacedDigit()
+    }
+
+    private func chooseMovie() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie]
+        panel.prompt = "Import"
+        if panel.runModal() == .OK, let url = panel.url { importMovie(url) }
+    }
+
+    private func importMovie(_ url: URL) {
+        if video.ready { runVideo(url) }
+        else { pendingMovie = url; askSetup = true }
+    }
+
+    private func runVideo(_ url: URL) {
+        isTrainingLive = false
+        inspector = false
+        video.run(url) { model in load(model, scene: false, title: url.lastPathComponent) }
+    }
+
+    private func resetCamera() {
+        if let fov = videoFOV {
+            cameraController.target = SIMD3(0, 0, 4)
+            cameraController.yaw = 0
+            cameraController.pitch = 0
+            cameraController.distance = 4
+            cameraController.fovYDegrees = fov
+            return
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.80))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .stroke(Color.green.opacity(0.55), lineWidth: 1.2)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        cameraController.fovYDegrees = 50
+        cameraController.resetToScene(center: SIMD3(stats.scene_center_x, stats.scene_center_y, stats.scene_center_z),
+                                      extent: stats.scene_extent)
+    }
+
+    private func load(_ url: URL, scene: Bool, title: String? = nil, temporary: Bool = false) {
+        isTrainingLive = false
+        importing = true
+        if scene || title == nil { video.result = nil; video.log = nil }
+        var cfg = igs_default_config()
+        cfg.eval_split = true
+        cfg.backend = selectedBackend
+        cfg.loss_mode = selectedLossMode
+        cfg.active_tiles_ratio = Float(activeTilesRatio)
+        let config = cfg
+        // Keep the current model until a replacement has loaded successfully.
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { if temporary { try? FileManager.default.removeItem(at: url) } }
+            let newEngine = ViewerEngine(config)
+            let success = (newEngine?.handle).map { scene ? igs_engine_load_colmap($0, url.path) : igs_engine_load_ply($0, url.path) } ?? false
+            DispatchQueue.main.async {
+                importing = false
+                guard success, let h = newEngine?.handle else {
+                    video.problem = newEngine.flatMap { igs_engine_last_error($0.handle) }.map { String(cString: $0) } ?? "Metal initialization failed."
+                    return
+                }
+                engine = newEngine
+                videoFOV = nil
+                let folder = url.deletingLastPathComponent()
+                let timingFile = folder.appending(path: "timings.json")
+                if !scene, url.lastPathComponent == "model.ply",
+                   let size = try? timingFile.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 16384,
+                   let data = try? Data(contentsOf: timingFile),
+                   let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let fov = record["first_fov_y"] as? NSNumber, (1...175).contains(fov.intValue) {
+                    videoFOV = fov.floatValue
+                }
+                igs_engine_set_split_snapshot_step(h, autoSnapshotStep)
+                refreshStats()
+                resetCamera()
+                sceneName = title ?? url.lastPathComponent
+                inspector = scene
+                statusBanner = scene ? "Choose Train in the toolbar to start." : "\(stats.active_gaussians.formatted()) Gaussians · Drag to orbit, scroll to zoom."
+            }
+        }
     }
 
     private func psnrSummaryString() -> String {
@@ -366,14 +343,6 @@ struct MacViewerContentView: View {
         return s.isEmpty ? "Snapshot" : s
     }
 
-    private func metricRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).fontWeight(.semibold)
-        }
-    }
-
     private func ensureEngineInitialized() {
         guard engineHandle == nil else { return }
         var cfg = igs_default_config()
@@ -382,7 +351,7 @@ struct MacViewerContentView: View {
         cfg.backend = selectedBackend
         cfg.loss_mode = selectedLossMode
         cfg.active_tiles_ratio = Float(activeTilesRatio)
-        engineHandle = igs_engine_create(&cfg, nil)
+        engine = ViewerEngine(cfg)
         if let h = engineHandle {
             igs_engine_set_split_snapshot_step(h, autoSnapshotStep)
         }
@@ -462,34 +431,50 @@ struct MacViewerContentView: View {
         }
     }
 
-    private func openColmapFolder() {
-        ensureEngineInitialized()
-        guard let h = engineHandle else { return }
+    private func openReconstruction() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            isTrainingLive = false
-            igs_engine_clear_comparison_snapshot(h)
-            if igs_engine_load_colmap(h, url.path) {
-                igs_engine_set_split_snapshot_step(h, autoSnapshotStep)
-                refreshStats()
-                cameraController.resetToScene(
-                    center: SIMD3<Float>(stats.scene_center_x, stats.scene_center_y, stats.scene_center_z),
-                    extent: stats.scene_extent
-                )
-                statusBanner = "Loaded COLMAP scene: \(url.lastPathComponent) (Auto-Snapshot @ Step \(autoSnapshotStep))"
-            } else if let cErr = igs_engine_last_error(h) {
-                statusBanner = "Load error: \(String(cString: cErr))"
+        panel.message = "Choose the reconstruction folder containing cameras, images and points3D files."
+        panel.prompt = "Choose Model"
+        guard panel.runModal() == .OK, let model = panel.url else { return }
+        let fm = FileManager.default
+        guard ["bin", "txt"].contains(where: { ext in
+            ["cameras", "images", "points3D"].allSatisfy {
+                fm.fileExists(atPath: model.appending(path: $0 + "." + ext).path)
             }
+        }) else {
+            video.problem = "Choose the folder with all three reconstruction files."
+            return
         }
+        panel.message = "Choose the matching source photos."
+        panel.prompt = "Choose Photos"
+        guard panel.runModal() == .OK, let photos = panel.url else { return }
+        let staging = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: staging.appending(path: "sparse"), withDestinationURL: model)
+            try fm.createSymbolicLink(at: staging.appending(path: "images"), withDestinationURL: photos)
+            load(staging, scene: true, title: model.lastPathComponent, temporary: true)
+        } catch {
+            try? fm.removeItem(at: staging)
+            video.problem = error.localizedDescription
+        }
+    }
+
+    private func openColmapFolder() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a scene with images and a sparse reconstruction from COLMAP or GLUEMAP."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        if panel.runModal() == .OK, let url = panel.url { load(url, scene: true) }
     }
 
     private func openComparisonPlyFile() {
         ensureEngineInitialized()
         guard let h = engineHandle else { return }
         let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "ply") ?? .data]
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         if panel.runModal() == .OK, let url = panel.url {
@@ -510,24 +495,9 @@ struct MacViewerContentView: View {
     }
 
     private func openPlyFile() {
-        ensureEngineInitialized()
-        guard let h = engineHandle else { return }
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        if panel.runModal() == .OK, let url = panel.url {
-            isTrainingLive = false
-            if igs_engine_load_ply(h, url.path) {
-                refreshStats()
-                cameraController.resetToScene(
-                    center: SIMD3<Float>(stats.scene_center_x, stats.scene_center_y, stats.scene_center_z),
-                    extent: stats.scene_extent
-                )
-                statusBanner = "Loaded Bottom PLY (B): \(url.lastPathComponent) (\(stats.active_gaussians) splats)"
-            } else if let cErr = igs_engine_last_error(h) {
-                statusBanner = "PLY error: \(String(cString: cErr))"
-            }
-        }
+        panel.allowedContentTypes = [UTType(filenameExtension: "ply") ?? .data]
+        if panel.runModal() == .OK, let url = panel.url { load(url, scene: false) }
     }
 
     private func runEvaluation() {

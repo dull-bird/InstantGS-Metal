@@ -2,11 +2,26 @@
 
 [简体中文](README_CN.md) · [M6 measurements](benchmarks/m6.csv) · [Apache 2.0](LICENSE)
 
-Train 3D Gaussian splats from a COLMAP scene, inspect them in a SwiftUI viewer and export a `.ply` or `.splat` model. This independent implementation draws on [InstantGS](https://arxiv.org/abs/2612.29510) and runs the training loop in C++20, Objective-C++ and Metal 3.1.
+Train 3D Gaussian splats from a video or a reconstructed scene, inspect them in a SwiftUI viewer and export a `.ply` or `.splat` model. This independent implementation draws on [InstantGS](https://arxiv.org/abs/2612.29510) and runs the training loop in C++20, Objective-C++ and Metal 3.1.
 
 **macOS 14+ on Apple Silicon** — The CLI and Metal pipelines were tested on an Apple M6. The viewer requests 120 Hz on supported displays. Actual presentation rate depends on the scene and display.
 
-**iOS 17+** — The [app sources and XcodeGen configuration](Apps/iOSApp) are included. The framework build and Swift type check passed against the iPhoneOS SDK. Building and running the complete app on an iPhone, including capture and performance tests, remains unverified.
+**iOS 17+** — The [app sources and XcodeGen configuration](Apps/iOSApp) are included. The framework, Swift type check and unsigned Release app build passed for generic iOS devices. Signing, capture and performance on a physical iPhone remain unverified.
+
+## Start with a video
+
+These features are on `main`. With Xcode and the Metal toolchain installed, run the following from the repository root.
+
+```sh
+make
+open build/InstantGSViewer.app
+```
+
+1. **Import a video.** Drop a short clip into the window or choose **Import Video…**. Move around a stationary subject. The first run requires [uv](https://docs.astral.sh/uv/) and [FFmpeg](https://ffmpeg.org/). Confirm setup to download Python packages, DA3 source and [DA3-Small weights](https://huggingface.co/depth-anything/DA3-SMALL) (137 MB, Apache 2.0). Processing stays local. No COLMAP installation is required.
+2. **Inspect the result.** The model opens from the first camera pose. Drag to orbit, right-drag to pan and scroll to zoom. Choose **Show in Finder** for the model, preview and timings in `Movies/InstantGS`.
+3. **Already have camera poses?** Use **Open Scene…** for a scene with `images/` and `sparse/0/`, then choose **Train**. For separate model and photo directories choose **Open → Import GLUEMAP Result…**. [ETH Zürich’s GLUEMAP](https://github.com/colmap/gluemap) requires CUDA for reconstruction. The Mac app imports its output.
+
+**M6 video test.** A five-second clip encoded from the first 60 Truck photos supplied only RGB. We sampled 12 frames at 504×280, seeded 99,996 colored points and trained for 100 steps. Across three separate launches after warm-up, median Metal training took **0.681 s** and median process time including Python startup and export was **4.01 s**. First use can take longer. Every view contributed to training. The preview is an input view. [Stage timings](benchmarks/video_m6.csv) · [Reconstruction options and iPhone signing](docs/Reconstruction.md)
 
 ## Apple Silicon & Metal porting summary
 
@@ -34,7 +49,7 @@ The training pipeline implements ideas from the published papers independently. 
 | Parity tests | Compare CPU gradient implementations against FP64 finite differences and check Metal buffer offsets. | Host tests on Linux and macOS, plus pipeline initialization on M6. | [test_fp64_parity.mm](Tests/test_fp64_parity.mm), [InstantGSMath.hpp](Core/InstantGSMath.hpp) |
 | iOS capture & training | Convert ARKit poses to pinhole cameras, seed points from LiDAR depth and expose training and viewing in SwiftUI. | SDK build and type check passed. iPhone validation pending. | [Apps/iOSApp](Apps/iOSApp), [build_ios_framework.sh](scripts/build_ios_framework.sh) |
 
-## Start on macOS
+## Train from a COLMAP scene in Terminal
 
 Use Xcode with the Metal toolchain. Run these commands from the repository root with your own scene containing `images/` and `sparse/0/`.
 
@@ -52,7 +67,7 @@ To compare training stages, add `--compare-split --split-snapshot-step 50 --rend
 
 On Linux, `make test` builds only the host C++20 math and parity tests. Metal training and the viewer require Apple hardware.
 
-## Apple M6 results
+## Apple M6 results with supplied camera poses
 
 Each row below is the arithmetic mean of 12 equally weighted scene and preset combinations. Percentage changes use the ratio of means. [Full results](benchmarks/m6.csv) include all three versions. Fields missing from the earlier records are blank.
 

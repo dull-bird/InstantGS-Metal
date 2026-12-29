@@ -85,12 +85,12 @@ $(CLI_BIN): Core/CLI_main.mm $(LIB_CORE) $(METALLIB_OUT)
 $(TEST_BIN): Tests/test_fp64_parity.mm $(LIB_CORE) $(METALLIB_OUT)
 	$(CXX) $(OBJCXX_FLAGS) $< $(LIB_CORE) $(APPLE_FRAMEWORKS) -o $@
 
-app: $(LIB_CORE) $(METALLIB_OUT) Apps/MacViewer/MacViewerApp.swift Apps/MacViewer/MetalView.swift Apps/MacViewer/BridgingHeader.h
+app: $(CLI_BIN) Apps/Shared/FramePresenter.swift Apps/MacViewer/VideoImport.swift Apps/MacViewer/MacViewerApp.swift Apps/MacViewer/MetalView.swift Apps/MacViewer/BridgingHeader.h
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	$(SWIFTC) -O -target arm64-apple-macos$(MACOS_MIN) \
 		-import-objc-header Apps/MacViewer/BridgingHeader.h \
 		Apps/MacViewer/MacViewerApp.swift \
-		Apps/MacViewer/MetalView.swift \
+		Apps/Shared/FramePresenter.swift Apps/MacViewer/VideoImport.swift Apps/MacViewer/MetalView.swift \
 		$(LIB_CORE) \
 		-lc++ \
 		$(APPLE_FRAMEWORKS) \
@@ -98,7 +98,7 @@ app: $(LIB_CORE) $(METALLIB_OUT) Apps/MacViewer/MacViewerApp.swift Apps/MacViewe
 		-framework SwiftUI \
 		-framework UniformTypeIdentifiers \
 		-o $(APP_BIN)
-	cp $(METALLIB_OUT) $(APP_BUNDLE)/Contents/Resources/instantgs.metallib
+	cp $(METALLIB_OUT) $(CLI_BIN) scripts/setup_video.py scripts/video_to_3dgs.py $(APP_BUNDLE)/Contents/Resources/
 	@printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -121,7 +121,7 @@ ios:
 	$(IOS_SWIFTC) -typecheck -target arm64-apple-ios$(IOS_MIN) \
 		-sdk "$$(xcrun -sdk iphoneos --show-sdk-path)" \
 		-import-objc-header Apps/iOSApp/BridgingHeader.h \
-		Apps/iOSApp/*.swift
+		Apps/Shared/*.swift Apps/iOSApp/*.swift
 
 else
 
