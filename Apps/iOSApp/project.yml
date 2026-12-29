@@ -1,0 +1,46 @@
+name: InstantGSiOS
+options:
+  bundleIdPrefix: org.instantgs
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "15.2"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+    MTL_LANGUAGE_REVISION: "Metal31"
+    ARCHS: arm64
+
+targets:
+  InstantGSiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: .
+        excludes:
+          - project.yml
+      - path: ../../Shaders
+      - path: ../../Core
+        excludes:
+          - CLI_main.mm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.instantgs.metal.ios
+        INFOPLIST_FILE: Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: BridgingHeader.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - ../../Core
+          - ../../Shaders
+    dependencies:
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: ARKit.framework
+      - sdk: SceneKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreImage.framework
+      - sdk: CoreText.framework
+      - sdk: ImageIO.framework

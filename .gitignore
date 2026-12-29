@@ -1,0 +1,44 @@
+# Build products
+build/
+build-ios/
+cmake-build-*/
+DerivedData/
+*.metallib
+*.air
+*.o
+*.a
+*.dylib
+*.app/
+*.xcframework/
+*.xcodeproj/
+xcuserdata/
+*.xcuserstate
+__pycache__/
+*.pyc
+
+# Local data, models and render outputs
+output_instantgs/
+data/
+media/
+*.ply
+*.splat
+*.spz
+*.ckpt
+*.pth
+*.safetensors
+*.mp4
+*.zip
+holdout*.png
+metrics.json
+ab_report.json
+
+# Machine-specific files and credentials
+.DS_Store
+._*
+__MACOSX/
+.env
+.env.*
+*.pem
+*.p12
+*.key
+*.mobileprovision

@@ -1,0 +1,33 @@
+InstantGS-Metal
+Copyright 2026 InstantGS-Metal Contributors
+
+This independent Apple Silicon implementation is licensed under Apache-2.0.
+
+Research references
+
+1. Jongyoon Kim and Jungdam Won. InstantGS: Redesigning 3D Gaussian
+   Splatting for Subsecond Training (2026).
+   https://arxiv.org/abs/2612.29510
+
+2. Bernhard Kerbl, Georgios Kopanas, Thomas Leimkuehler and George Drettakis.
+   3D Gaussian Splatting for Real-Time Radiance Field Rendering (2023).
+   https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/
+
+3. Saswat Subhajyoti Mallick, Rahul Goel, Bernhard Kerbl, Francisco Vicente
+   Carrasco, Markus Steinberger and Fernando De La Torre. Taming 3DGS:
+   High-Quality Radiance Fields with Limited Resources (2024).
+   https://arxiv.org/abs/2406.15643
+
+Benchmark references
+
+4. Arno Knapitsch, Jaesik Park, Qian-Yi Zhou and Vladlen Koltun.
+   Tanks and Temples: Benchmarking Large-Scale Scene Reconstruction (2017).
+   https://www.tanksandtemples.org/
+
+5. Peter Hedman, Julien Philip, True Price, Jan-Michael Frahm, George Drettakis
+   and Gabriel Brostow. Deep Blending for Free-Viewpoint Image-Based
+   Rendering (2018).
+   https://www-sop.inria.fr/reves/Basilic/2018/HPPFDB18/
+
+Only numerical benchmark results are included. Datasets and scene renders
+are excluded from this release.
