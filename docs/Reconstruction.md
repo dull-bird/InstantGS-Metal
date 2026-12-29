@@ -44,6 +44,25 @@ The [M6 measurements](../benchmarks/video_m6.csv) use three separate process lau
 - `cli_s` includes the nested `train_s`, scene loading, preview, offscreen renders and PLY export. Do not add training twice.
 - `process_s` includes Python startup and shutdown, measured with macOS `/usr/bin/time -l`. `peak_footprint_bytes` is the process footprint from that tool. It is neither dedicated GPU memory nor a simultaneous sum of all child processes.
 
+### Where the time goes on M6
+
+These are separate profiling runs with the same 12 Truck frames as the video test, at 504×280. Each row gives three measurements in seconds. The frontend and training profiles were collected independently. Use the process measurements above for end-to-end latency.
+
+| Stage | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| Checkpoint hash | 0.0566 | 0.0456 | 0.0466 |
+| Torch, DA3 and related imports | 1.2010 | 0.6196 | 0.5893 |
+| Construct model and load weights on MPS | 0.1632 | 0.1340 | 0.1561 |
+| Preprocess inputs | 0.0650 | 0.0522 | 0.0664 |
+| DA3 forward pass, including input transfer | 1.9911 | 1.6035 | 1.5244 |
+| Process outputs | 0.0238 | 0.0258 | 0.0354 |
+| Metal training timer, 100 steps | 0.675038 | 0.674362 | 0.673673 |
+| GPU time within those 100 steps | 0.669208 | 0.669396 | 0.668817 |
+
+The [video script](../scripts/video_to_3dgs.py) starts a fresh process for each import. Frontend profiling used a wall clock with MPS synchronization around the model stages, including the first forward pass. Import time excludes Python startup and top-level imports. The training profile used the fast preset, butterfly backend, 99,996 seeds and black background. A temporary instrumented build summed Metal command buffer end minus start timestamps over the seven batches in [train_steps](../Core/InstantGSEngine.mm). The training timer includes those batches. Their duration does not measure GPU occupancy.
+
+The viewer can render a trained scene with a forward pass. Training also computes losses and gradients and updates Gaussian parameters. Compare hardware with the same inputs, resolution, point count, step schedule, quality target and timing boundaries. No paired CUDA measurement was made here.
+
 ## iPhone signing checklist
 
 1. On a Mac with Xcode and XcodeGen, run `make ios` in the repository root, then `cd Apps/iOSApp && xcodegen generate && open InstantGSiOS.xcodeproj`.

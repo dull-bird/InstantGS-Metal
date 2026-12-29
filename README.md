@@ -4,6 +4,16 @@
 
 Train 3D Gaussian splats from a video or a reconstructed scene, inspect them in a SwiftUI viewer and export a `.ply` or `.splat` model. This independent implementation draws on [InstantGS](https://arxiv.org/abs/2612.29510) and runs the training loop in C++20, Objective-C++ and Metal 3.1.
 
+[![A lighthouse video on the left and its reconstructed 3D model on the right](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/preview.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4)
+
+**Try it yourself** · [Download the four-second input video](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/lighthouse-input.mp4) and drag it into InstantGSViewer on `main`. The left side shows the 12 source frames. The right side shows new views rendered from the exported model after 100 Metal steps. DA3-Small estimated the cameras and depth from RGB alone.
+
+[Video to 3D · 6 s MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4) · [Training and a 360° orbit · 12 s MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+
+The second recording uses 96 views with known camera poses and colored surface points. It shows a training timelapse followed by a full orbit at step 2,400. Both recordings use an original synthetic scene on Apple M6. Playback time is independent of processing time.
+
+[![Training timelapse and a full orbit around the lighthouse](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/orbit.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+
 **macOS 14+ on Apple Silicon** — The CLI and Metal pipelines were tested on an Apple M6. The viewer requests 120 Hz on supported displays. Actual presentation rate depends on the scene and display.
 
 **iOS 17+** — The [app sources and XcodeGen configuration](Apps/iOSApp) are included. The framework, Swift type check and unsigned Release app build passed for generic iOS devices. Signing, capture and performance on a physical iPhone remain unverified.
@@ -22,6 +32,8 @@ open build/InstantGSViewer.app
 3. **Already have camera poses?** Use **Open Scene…** for a scene with `images/` and `sparse/0/`, then choose **Train**. For separate model and photo directories choose **Open → Import GLUEMAP Result…**. [ETH Zürich’s GLUEMAP](https://github.com/colmap/gluemap) requires CUDA for reconstruction. The Mac app imports its output.
 
 **M6 video test.** A five-second clip encoded from the first 60 Truck photos supplied only RGB. We sampled 12 frames at 504×280, seeded 99,996 colored points and trained for 100 steps. Across three separate launches after warm-up, median Metal training took **0.681 s** and median process time including Python startup and export was **4.01 s**. First use can take longer. Every view contributed to training. The preview is an input view. [Stage timings](benchmarks/video_m6.csv) · [Reconstruction options and iPhone signing](docs/Reconstruction.md)
+
+**GPU timing.** In a separate profile of the same Truck frames, 100 steps took 0.674 s with a median of 0.669 s in Metal command buffers. Video reconstruction also spends time on DA3 inference (1.604 s) and Python imports (0.620 s). [Timing method and limitations](docs/Reconstruction.md)
 
 ## Apple Silicon & Metal porting summary
 

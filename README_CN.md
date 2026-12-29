@@ -4,6 +4,16 @@
 
 从视频或已重建的场景训练三维高斯模型，在 SwiftUI 查看器里检查结果，并导出 `.ply` 或 `.splat`。本项目参考 [InstantGS 论文](https://arxiv.org/abs/2612.29510)，用 C++20、Objective-C++ 和 Metal 3.1 独立实现训练与渲染。
 
+[![左边是灯塔输入视频，右边是重建出的三维模型](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/preview.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4)
+
+**自己试一下** · [下载 4 秒灯塔视频](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/lighthouse-input.mp4)，拖进 `main` 分支构建的 InstantGSViewer。左边是 12 帧原始画面，右边是训练 100 步后从导出的三维模型渲染的新视角。DA3-Small 仅凭 RGB 画面估计相机和深度。
+
+[视频转三维 · 6 秒 MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4) · [训练过程与 360° 环绕 · 12 秒 MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+
+第二段单独使用 96 个已知相机位姿的视角和带颜色的表面点。前 4 秒是训练延时录像，随后环绕展示第 2,400 步的模型。两段都在 Apple M6 上使用原创合成场景录制，播放时长不代表处理耗时。
+
+[![灯塔训练延时录像与 360° 环绕展示](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/orbit.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+
 **macOS 14+ 和 Apple Silicon** — 命令行训练与 Metal 管线已在 Apple M6 上实测。查看器在支持的屏幕上请求 120 Hz 刷新率，实际显示帧率取决于场景与屏幕。
 
 **iOS 17+** — 已提供 [App 源码和 XcodeGen 配置](Apps/iOSApp)。iPhoneOS 框架、Swift 类型检查和完整 App 的无签名 Release 构建均已通过。签名安装、采集和性能仍待 iPhone 真机验证。
@@ -22,6 +32,8 @@ open build/InstantGSViewer.app
 3. **已有重建结果**。用 **Open Scene…** 选择含 `images/` 和 `sparse/0/` 的目录，再点 **Train**。若 [ETH Zürich GLUEMAP](https://github.com/colmap/gluemap) 的模型和照片分开存放，选择 **Open → Import GLUEMAP Result…**，先选模型目录，再选照片目录。GLUEMAP 官方推理依赖 CUDA，Mac 端仅导入结果。
 
 **M6 视频测试**。用 Truck 前 60 张图像合成 5 秒视频，仅输入 RGB，抽取 12 帧，在 504×280 下用 99,996 个彩色点训练 100 步。预热后独立运行三次，Metal 训练中位数 **0.681 秒**，包含 Python 进程启动和模型导出的总耗时中位数 **4.01 秒**。所有视角都用于训练，预览不代表留出集画质。首次加载可能更慢。[分段数据](benchmarks/video_m6.csv) · [重建方案与 iPhone 签名清单](docs/Reconstruction.md)
+
+**GPU 计时**。对同一组 Truck 视频帧单独复测，100 步训练耗时中位数为 0.674 秒，其中 Metal 命令缓冲区的 GPU 时间合计中位数为 0.669 秒。视频流程还包含 DA3 前向推理（1.604 秒）和 Python 依赖导入（0.620 秒）等工作。[计时方法及边界](docs/Reconstruction.md)
 
 ## Apple Silicon 与 Metal 移植对照
 
