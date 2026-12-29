@@ -2,32 +2,39 @@
 
 [English](README.md) · [M6 实测数据](benchmarks/m6.csv) · [Apache 2.0](LICENSE)
 
-从视频或已重建的场景训练三维高斯模型，在 SwiftUI 查看器里检查结果，并导出 `.ply` 或 `.splat`。本项目参考 [InstantGS 论文](https://arxiv.org/abs/2612.29510)，用 C++20、Objective-C++ 和 Metal 3.1 独立实现训练与渲染。
+用视频或一组有重叠视角的照片在 Mac 上重建三维高斯场景。可以旋转查看、对比模型，导出 PLY 或 SPLAT。训练引擎参考 [InstantGS 论文](https://arxiv.org/abs/2612.29510)，使用 C++20 和 Metal 独立实现。
 
-[![左边是灯塔输入视频，右边是重建出的三维模型](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/preview.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4)
+**[下载 Mac 版 · Apple Silicon](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/InstantGS-Metal-3.8.0-beta.1-arm64.zip)** · [测试版说明与校验值](https://github.com/dull-bird/InstantGS-Metal/releases/tag/v3.8.0-beta.1)
 
-**自己试一下** · [下载 4 秒灯塔视频](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/lighthouse-input.mp4)，拖进 `main` 分支构建的 InstantGSViewer。左边是 12 帧原始画面，右边是训练 100 步后从导出的三维模型渲染的新视角。DA3-Small 仅凭 RGB 画面估计相机和深度。
+需要 macOS 14 或更高版本。测试版仅有本地临时签名，未经 Apple 公证，系统可能阻止打开。下方也提供源码构建方法。
 
-[视频转三维 · 6 秒 MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4) · [训练过程与 360° 环绕 · 12 秒 MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+[![泳池别墅从训练到 360° 环绕，画面中显示累计训练耗时](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4)
 
-第二段单独使用 96 个已知相机位姿的视角和带颜色的表面点。前 4 秒是训练延时录像，随后环绕展示第 2,400 步的模型。两段都在 Apple M6 上使用原创合成场景录制，播放时长不代表处理耗时。
+[观看训练与环绕录像 · MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4) · 画面中的计时器显示 M6 上实际累计的训练耗时。这个独立演示用了 96 张已知相机位姿的合成图像和 100,800 个带颜色的表面点，前 4 秒是延时录像。
 
-[![灯塔训练延时录像与 360° 环绕展示](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/orbit.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+[![左侧为输入视频，右侧为 3,500 步重建效果，底部标出总耗时和训练耗时](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/reconstruction.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/reconstruction.mp4)
+
+[观看左右对比 · MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/reconstruction.mp4) · [下载 4 秒输入视频](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/lighthouse-input.mp4)
+
+左边是 12 帧原始画面，右边是从导出的模型沿插值相机路径渲染的新视角。M6 上这次 Quality 模式从抽帧到导出共 **64.56 秒**，其中 1024×640、3,500 步 Metal 训练用时 **60.81 秒**。DA3-Small 仅凭 RGB 画面估计相机和深度，细小边缘仍有重影。数据来自单次命令行运行，未计入首次安装与 Python 启动。App 使用另一套解码器。两段录像均采用原创合成场景。
 
 **macOS 14+ 和 Apple Silicon** — 命令行训练与 Metal 管线已在 Apple M6 上实测。查看器在支持的屏幕上请求 120 Hz 刷新率，实际显示帧率取决于场景与屏幕。
 
 **iOS 17+** — 已提供 [App 源码和 XcodeGen 配置](Apps/iOSApp)。iPhoneOS 框架、Swift 类型检查和完整 App 的无签名 Release 构建均已通过。签名安装、采集和性能仍待 iPhone 真机验证。
 
-## 从视频开始
+## 打开第一个场景
 
-以下功能在 `main` 分支提供。使用带 Metal 工具链的 Xcode。在仓库根目录执行以下命令。
+解压后把 InstantGSViewer 拖到「应用程序」。点 **Try Lighthouse Offline** 就能在本地训练内置样例，无需下载依赖。也可用带 Metal 工具链的 Xcode 在仓库根目录运行 `make && open build/InstantGSViewer.app`。源码仓库不含安装包里的样例和图标。
 
-```sh
-make
-open build/InstantGSViewer.app
-```
+| 现有素材 | 打开方式 |
+| --- | --- |
+| 一段短视频 | 拖入系统支持解码的视频，或点 **Video…**。AVFoundation 抽取 12 帧。 |
+| 多张照片 | 点 **Photos…** 或拖入至少两张宽高比一致、有重叠视角的 JPEG、HEIC、PNG 或 TIFF 照片。 |
+| 照片文件夹 | 点 **Folder…**，按文件名自然顺序从顶层均匀选取最多 12 张。 |
+| 已重建场景 | 拖入场景目录，或用 **Open → Import GLUEMAP Result…** 分别指定模型与照片目录。 |
+| 高斯 PLY | 拖入模型、点 **Open PLY…**，或从 Finder「打开方式」选择本应用。 |
 
-1. **导入视频**。把短视频拖入窗口，或点 **Import Video…**。拍摄时围绕静止物体缓慢移动，避免原地旋转。首次设置需要 [uv](https://docs.astral.sh/uv/) 和 [FFmpeg](https://ffmpeg.org/)，确认后下载 Python 依赖、DA3 源码和约 137 MB 的 [DA3-Small 权重](https://huggingface.co/depth-anything/DA3-SMALL)（Apache-2.0）。视频在本机处理，无需安装或运行 COLMAP。
+1. **选择画质**。Quick 训练 100 步，Detail 训练 800 步，Quality 训练 3,500 步。照片和视频重建需要 [uv](https://docs.astral.sh/uv/)，首次运行会下载 Python 依赖、DA3 源码和 [137 MB 的 DA3-Small 权重](https://huggingface.co/depth-anything/DA3-SMALL)。素材在本地处理，只有命令行视频解码需要 FFmpeg。
 2. **查看结果**。训练结束后从第一帧的相机位置打开模型。拖动旋转，右键拖动平移，滚轮缩放。点 **Show in Finder** 在 `Movies/InstantGS` 查看模型、预览图与耗时记录。
 3. **已有重建结果**。用 **Open Scene…** 选择含 `images/` 和 `sparse/0/` 的目录，再点 **Train**。若 [ETH Zürich GLUEMAP](https://github.com/colmap/gluemap) 的模型和照片分开存放，选择 **Open → Import GLUEMAP Result…**，先选模型目录，再选照片目录。GLUEMAP 官方推理依赖 CUDA，Mac 端仅导入结果。
 

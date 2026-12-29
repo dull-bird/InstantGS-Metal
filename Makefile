@@ -107,8 +107,17 @@ app: $(CLI_BIN) Apps/Shared/FramePresenter.swift Apps/MacViewer/VideoImport.swif
 		'<key>CFBundleIdentifier</key><string>org.instantgs.metal.macviewer</string>' \
 		'<key>CFBundleName</key><string>InstantGSViewer</string>' \
 		'<key>CFBundlePackageType</key><string>APPL</string>' \
-		'<key>CFBundleShortVersionString</key><string>3.7.0</string>' \
-		'<key>CFBundleVersion</key><string>1</string>' \
+		'<key>CFBundleShortVersionString</key><string>3.8.0</string>' \
+		'<key>CFBundleVersion</key><string>3801</string>' \
+		'<key>CFBundleIconFile</key><string>AppIcon</string>' \
+		'<key>CFBundleDocumentTypes</key><array><dict>' \
+		'<key>CFBundleTypeName</key><string>Gaussian PLY</string>' \
+		'<key>CFBundleTypeExtensions</key><array><string>ply</string></array>' \
+		'<key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string>' \
+		'</dict><dict><key>CFBundleTypeName</key><string>Video</string>' \
+		'<key>LSItemContentTypes</key><array><string>public.movie</string></array>' \
+		'<key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string>' \
+		'</dict></array>' \
 		'<key>LSMinimumSystemVersion</key><string>$(MACOS_MIN)</string>' \
 		'<key>NSHighResolutionCapable</key><true/>' \
 		'</dict></plist>' > $(APP_BUNDLE)/Contents/Info.plist

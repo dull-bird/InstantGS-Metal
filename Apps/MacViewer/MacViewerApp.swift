@@ -44,11 +44,13 @@ struct MacViewerContentView: View {
     @State private var statusBanner = ""
     @State private var sceneName = "InstantGS"
     @State private var inspector = false
-    @State private var pendingMovie: URL?
+    @State private var pendingSource: MediaSource?
     @State private var askSetup = false
+    @State private var quality: ImportQuality = .detail
     @State private var importing = false
     @StateObject private var video = VideoImport()
     private var hasModel: Bool { stats.active_gaussians > 0 || compStats.has_snapshot }
+    private var sample: URL? { Bundle.main.url(forResource: "Lighthouse", withExtension: nil) }
     private var busy: Bool { importing || !video.stage.isEmpty }
 
     var body: some View {
@@ -65,30 +67,30 @@ struct MacViewerContentView: View {
                 ContentUnavailableView {
                     Label("Create a 3D Scene", systemImage: "cube.transparent")
                 } description: {
-                    Text("Choose a short video of a stationary subject. Move around it slowly and keep it in view.")
-                        .frame(maxWidth: 340)
+                    Text("Move around a still subject. Choose a short video or overlapping photos taken from different angles.")
+                        .frame(maxWidth: 390)
                 } actions: {
-                    Button("Import Video…", systemImage: "film", action: chooseMovie)
-                        .buttonStyle(.borderedProminent).controlSize(.large)
+                    HStack {
+                        Button("Video…", systemImage: "film", action: chooseMovie)
+                        Button("Photos…", systemImage: "photo.on.rectangle") { choosePhotos(folder: false) }
+                        Button("Folder…", systemImage: "folder") { choosePhotos(folder: true) }
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
+                    if let sample {
+                        Button("Try Lighthouse Offline", systemImage: "play.circle") { openSample(sample) }
+                    }
                     HStack {
                         Button("Open Scene…", action: openColmapFolder)
                         Button("Open PLY…", action: openPlyFile)
                     }
-                    Text("Or drop a video, reconstruction folder or PLY file here.")
+                    Text("Drop photos, a video, a scene folder or a PLY here.")
                         .foregroundStyle(.secondary).font(.callout)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(sceneName)
-        .dropDestination(for: URL.self) { urls, _ in
-            guard !busy, let url = urls.first, url.isFileURL else { return false }
-            if url.hasDirectoryPath { load(url, scene: true) }
-            else if url.pathExtension.lowercased() == "ply" { load(url, scene: false) }
-            else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true { importMovie(url) }
-            else { return false }
-            return true
-        }
+        .onOpenURL { _ = route([$0]) }
+        .dropDestination(for: URL.self) { urls, _ in route(urls) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !statusBanner.isEmpty && !busy {
                 HStack {
@@ -105,7 +107,11 @@ struct MacViewerContentView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu("Open", systemImage: "folder") {
                     Button("Import Video…", action: chooseMovie).keyboardShortcut("i")
-                    Button("Open Scene…", action: openColmapFolder).keyboardShortcut("o")
+                    Button("Import Photos…") { choosePhotos(folder: false) }
+                    Button("Open Folder…") { choosePhotos(folder: true) }
+                    Divider()
+                    Button("Open COLMAP Scene…", action: openColmapFolder).keyboardShortcut("o")
+                    if let sample { Button("Try Lighthouse Offline") { openSample(sample) } }
                     Button("Import GLUEMAP Result…", action: openReconstruction)
                     Button("Open PLY…", action: openPlyFile)
                     Button("Open Comparison PLY…", action: openComparisonPlyFile).disabled(!hasModel)
@@ -133,11 +139,28 @@ struct MacViewerContentView: View {
             controls.inspectorColumnWidth(min: 260, ideal: 300, max: 380)
                 .disabled(busy || !hasModel)
         }
-        .alert("Set Up Video Import?", isPresented: $askSetup) {
-            Button("Set Up and Import") { if let url = pendingMovie { runVideo(url) } }
-            Button("Cancel", role: .cancel) { pendingMovie = nil }
-        } message: {
-            Text("Requires uv and FFmpeg. Downloads Python packages, the DA3 code and a 137 MB DA3-Small model once. Your video stays on this Mac. Results go to Movies/InstantGS.")
+        .sheet(isPresented: $askSetup) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Create a 3D Scene").font(.title2.bold())
+                Text(pendingSource?.summary ?? "")
+                Picker("Quality", selection: $quality) {
+                    ForEach(ImportQuality.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden()
+                Text(quality.summary).foregroundStyle(.secondary)
+                if !video.ready {
+                    Text("Setup requires uv. It downloads Python, dependencies, DA3 code and a 137 MB model. Your photos and videos stay on this Mac.")
+                    Link("Get uv", destination: URL(string: "https://docs.astral.sh/uv/getting-started/installation/")!)
+                }
+                Text("Results are saved in Movies/InstantGS.").font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { askSetup = false; pendingSource = nil }.keyboardShortcut(.cancelAction)
+                    Button(video.ready ? "Create" : "Set Up and Create") {
+                        askSetup = false
+                        runVideo()
+                    }.keyboardShortcut(.defaultAction)
+                }
+            }.padding(24).frame(width: 440)
         }
         .alert("Couldn’t Open Scene", isPresented: Binding(get: { video.problem != nil }, set: { if !$0 { video.problem = nil } })) {
             if let log = video.log { Button("Show Log") { NSWorkspace.shared.open(log) } }
@@ -244,18 +267,60 @@ struct MacViewerContentView: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie]
         panel.prompt = "Import"
-        if panel.runModal() == .OK, let url = panel.url { importMovie(url) }
+        if panel.runModal() == .OK { _ = route(panel.urls) }
     }
 
-    private func importMovie(_ url: URL) {
-        if video.ready { runVideo(url) }
-        else { pendingMovie = url; askSetup = true }
+    private func choosePhotos(folder: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = folder
+        panel.canChooseFiles = !folder
+        panel.allowsMultipleSelection = !folder
+        if !folder { panel.allowedContentTypes = [.jpeg, .png, .heic, .heif, .tiff] }
+        panel.message = folder ? "Choose a photo folder or a calibrated scene." : "Choose two or more overlapping photos."
+        if panel.runModal() == .OK { _ = route(panel.urls) }
     }
 
-    private func runVideo(_ url: URL) {
+    private func route(_ urls: [URL]) -> Bool {
+        guard !busy, let url = urls.first, urls.allSatisfy({ $0.isFileURL }) else { return false }
+        video.log = nil
+        do {
+            var photos = urls
+            if urls.count == 1, url.hasDirectoryPath {
+                if FileManager.default.fileExists(atPath: url.appending(path: "sparse").path) {
+                    load(url, scene: true)
+                    return true
+                }
+                photos = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]).filter { !$0.hasDirectoryPath && MediaSource.isPhoto($0) }
+            } else if urls.count == 1, url.pathExtension.lowercased() == "ply" {
+                load(url, scene: false)
+                return true
+            } else if urls.count == 1, UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {
+                pendingSource = .clip(url)
+                askSetup = true
+                return true
+            }
+            guard photos.count >= 2, photos.allSatisfy(MediaSource.isPhoto) else {
+                throw MediaSource.InputError("Choose at least two JPEG, HEIC, PNG or TIFF photos, one video, a COLMAP scene or one Gaussian PLY.")
+            }
+            pendingSource = .photos(photos.sorted(using: KeyPathComparator(\.lastPathComponent, comparator: .localizedStandard)))
+            askSetup = true
+        } catch {
+            video.problem = error.localizedDescription
+        }
+        return true
+    }
+
+    private func runVideo() {
+        guard let source = pendingSource else { return }
+        pendingSource = nil
         isTrainingLive = false
         inspector = false
-        video.run(url) { model in load(model, scene: false, title: url.lastPathComponent) }
+        video.run(source, quality: quality) { model in load(model, scene: false, title: source.title) }
+    }
+
+    private func openSample(_ url: URL) {
+        load(url, scene: true, title: "Lighthouse", demo: true)
     }
 
     private func resetCamera() {
@@ -272,7 +337,7 @@ struct MacViewerContentView: View {
                                       extent: stats.scene_extent)
     }
 
-    private func load(_ url: URL, scene: Bool, title: String? = nil, temporary: Bool = false) {
+    private func load(_ url: URL, scene: Bool, title: String? = nil, temporary: Bool = false, demo: Bool = false) {
         isTrainingLive = false
         importing = true
         if scene || title == nil { video.result = nil; video.log = nil }
@@ -281,6 +346,14 @@ struct MacViewerContentView: View {
         cfg.backend = selectedBackend
         cfg.loss_mode = selectedLossMode
         cfg.active_tiles_ratio = Float(activeTilesRatio)
+        if demo {
+            cfg.eval_split = false
+            cfg.total_iterations = 800
+            cfg.max_gaussians = 300000
+            cfg.active_tiles_ratio = 0.60
+            cfg.backend = 1
+            cfg.loss_mode = 0
+        }
         let config = cfg
         // Keep the current model until a replacement has loaded successfully.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -304,12 +377,17 @@ struct MacViewerContentView: View {
                    let fov = record["first_fov_y"] as? NSNumber, (1...175).contains(fov.intValue) {
                     videoFOV = fov.floatValue
                 }
+                if demo {
+                    videoFOV = 25.86
+                    splitMode = 0
+                }
                 igs_engine_set_split_snapshot_step(h, autoSnapshotStep)
                 refreshStats()
                 resetCamera()
                 sceneName = title ?? url.lastPathComponent
-                inspector = scene
-                statusBanner = scene ? "Choose Train in the toolbar to start." : "\(stats.active_gaussians.formatted()) Gaussians · Drag to orbit, scroll to zoom."
+                inspector = scene && !demo
+                isTrainingLive = demo
+                statusBanner = demo ? "Lighthouse · Drag to orbit, scroll to zoom. Export your result from the toolbar." : scene ? "Choose Train in the toolbar to start." : "\(stats.active_gaussians.formatted()) Gaussians · Drag to orbit, scroll to zoom."
             }
         }
     }

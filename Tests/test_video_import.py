@@ -2,12 +2,15 @@
 # Licensed under the Apache License, Version 2.0
 """Geometry checks without a model download or Apple hardware."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from types import SimpleNamespace
 
 import numpy as np
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from scripts.video_to_3dgs import train, write_scene
@@ -46,6 +49,19 @@ class ReconstructionTest(unittest.TestCase):
         np.testing.assert_allclose(points[[4746, 14746], 1:7], [[0, 0, 4, 46, 47, 0],
                                                               [1, 0, 4, 46, 47, 0]], atol=1e-8)
 
+    def test_detail_does_not_move_points(self):
+        frames = [self.root / f"{i}.png" for i in range(2)]
+        for f in frames:
+            Image.new("RGB", (204, 200), (13, 27, 51)).save(f)
+        report = write_scene(self.pred, self.root, 20000, frames)
+        self.assertEqual((report["width"], report["height"]), (204, 200))
+        folder = self.root / "sparse/0"
+        intrinsics = (folder / "cameras.txt").read_text().splitlines()[0].split()[4:]
+        np.testing.assert_allclose(np.array(intrinsics, float), [163.2, 150, 94.86, 95])
+        np.testing.assert_allclose(np.loadtxt(folder / "points3D.txt")[4746, 1:4], [0, 0, 4], atol=1e-12)
+        with Image.open(self.root / "images/0001.png") as image:
+            self.assertEqual(image.getpixel((203, 199)), (13, 27, 51))
+
     def test_no_parallax(self):
         self.pred.extrinsics[1] = self.pred.extrinsics[0]
         with self.assertRaisesRegex(ValueError, "baseline"):
@@ -55,6 +71,20 @@ class ReconstructionTest(unittest.TestCase):
         self.pred.depth[0] = np.nan
         with self.assertRaisesRegex(ValueError, "usable depth"):
             write_scene(self.pred, self.root, 20000)
+
+    def test_quality_presets(self):
+        for steps, preset, capacity in [(100, "fast", "20224"), (800, "fast", "300000"),
+                                        (3500, "quality", "500000")]:
+            for name in ("preview.png", "model.ply"):
+                (self.root / name).write_bytes(b"test")
+            count = 20000 if steps == 100 else 24000
+            (self.root / "metrics.json").write_text(json.dumps(
+                {"train_iterations": steps, "final_gaussian_count": count}))
+            with patch("scripts.video_to_3dgs.subprocess.run") as run:
+                train(self.root / "cli", self.root, steps, 20000, detail=steps > 100)
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("--preset") + 1], preset)
+                self.assertEqual(command[command.index("--max-gaussians") + 1], capacity)
 
     def test_density_window(self):
         with self.assertRaisesRegex(ValueError, "fixed-density"):

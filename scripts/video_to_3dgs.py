@@ -82,7 +82,7 @@ def predict(paths, model_dir, device, resolution):
     return output
 
 
-def write_scene(pred, scene, budget):
+def write_scene(pred, scene, budget, detail_frames=None):
     """Write PINHOLE cameras, WXYZ world-to-camera poses and colored depth samples."""
     depth = np.array(pred.depth, dtype=np.float64, copy=True)
     rgb = np.asarray(pred.processed_images)
@@ -130,6 +130,14 @@ def write_scene(pred, scene, budget):
     valid &= (depth > 0.3) & (depth < 2000)
     if not valid.any(axis=(1, 2)).all():
         raise ValueError("A frame is outside the clipping range")
+    # DA3 resizes the whole frame. Only the photometric targets change
+    # resolution. Depth, seed colors and unprojection keep their own grid.
+    tw, th = w, h
+    if detail_frames is not None:
+        if len(detail_frames) != n:
+            raise ValueError("Expected one detail image per camera")
+        with Image.open(detail_frames[0]) as source:
+            tw, th = source.size
     sparse = scene / "sparse" / "0"
     sparse.mkdir(parents=True)
     images = scene / "images"
@@ -138,11 +146,19 @@ def write_scene(pred, scene, budget):
     cameras, poses, cloud = [], [], []
     for i in range(n):
         name = f"{i + 1:04d}.png"
-        Image.fromarray(rgb[i]).save(images / name, compress_level=1)
+        if detail_frames is None:
+            Image.fromarray(rgb[i]).save(images / name, compress_level=1)
+        else:
+            with Image.open(detail_frames[i]) as source:
+                target = source.convert("RGB")
+                if target.size != (tw, th):
+                    target = target.resize((tw, th), Image.Resampling.LANCZOS)
+                target.save(images / name, compress_level=1)
         fx, fy = k[i, 0, 0], k[i, 1, 1]
         cx, cy = k[i, :2, 2]
         # The Metal loader subtracts 0.5 from COLMAP's corner-based principal point.
-        cameras.append(f"{i+1} PINHOLE {w} {h} {fx} {fy} {cx+0.5} {cy+0.5}\n")
+        sx, sy = tw / w, th / h
+        cameras.append(f"{i+1} PINHOLE {tw} {th} {fx*sx} {fy*sy} {(cx+0.5)*sx} {(cy+0.5)*sy}\n")
         fields = " ".join(f"{v:.12g}" for v in [*quat[i], *translation[i]])
         poses.append(f"{i+1} {fields} {i+1} {name}\n\n")
         idx = np.flatnonzero(valid[i])
@@ -161,7 +177,7 @@ def write_scene(pred, scene, budget):
     # No feature tracks are inferred. This is the engine's text input subset.
     np.savetxt(sparse / "points3D.txt", np.column_stack((np.arange(1, len(cloud)+1), cloud)),
                fmt="%d %.9g %.9g %.9g %d %d %d 0")
-    return {"width": w, "height": h, "frames": n, "seeds": len(cloud),
+    return {"width": tw, "height": th, "frames": n, "seeds": len(cloud),
             "first_fov_y": math.degrees(2 * math.atan(h / (2 * k[0, 1, 1])))}
 
 
@@ -170,19 +186,25 @@ def peak_mib(who):
     return round(peak / (1024**2 if sys.platform == "darwin" else 1024), 2)
 
 
-def train(cli, out, steps, seeds):
+def train(cli, out, steps, seeds, detail=False):
     # At 80..100 steps the 75% densification window closes before step 80.
-    if not 80 <= steps <= 100:
+    if detail and steps not in (800, 3500):
+        raise ValueError("Use 800 or 3500 steps for higher resolution")
+    if not detail and not 80 <= steps <= 100:
         raise ValueError("Use 80 to 100 steps for fixed-density training")
+    capacity = ((seeds + 255) // 256) * 256
+    if detail:
+        capacity = 500000 if steps == 3500 else 300000
     cmd = [str(cli), "--scene", str(out / "scene"), "--output", str(out),
-           "--preset", "fast", "--backend", "butterfly", "--iterations", str(steps),
-           "--max-gaussians", str(((seeds + 255) // 256) * 256),
+           "--preset", "quality" if steps == 3500 else "fast", "--backend", "butterfly", "--iterations", str(steps),
+           "--max-gaussians", str(capacity),
            "--export-ply", str(out / "model.ply"), "--render-holdout", str(out / "preview.png"),
            "--metrics-json", str(out / "metrics.json")]
     with (out / "metal.log").open("w") as log:
         subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=cli.parent)
     metrics = json.loads((out / "metrics.json").read_text())
-    if metrics["train_iterations"] != steps or metrics["final_gaussian_count"] != seeds:
+    count = metrics["final_gaussian_count"]
+    if metrics["train_iterations"] != steps or not 0 < count <= capacity or (not detail and count != seeds):
         raise RuntimeError("Unexpected iteration or Gaussian count. Inspect metal.log")
     if not all((out / f).stat().st_size for f in ("preview.png", "model.ply")):
         raise RuntimeError("Missing preview or model")
@@ -198,23 +220,42 @@ def main():
     parser.add_argument("--frames", type=int, default=12)
     parser.add_argument("--resolution", type=int, default=504)
     parser.add_argument("--points", type=int, default=100000)
-    parser.add_argument("--steps", type=int, default=100)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--steps", type=int)
+    mode.add_argument("--detail", action="store_true", help="Train 800 steps with higher-resolution RGB and densification")
+    mode.add_argument("--quality", action="store_true", help="Train 3500 steps with edge-aware loss")
     parser.add_argument("--cli", type=Path, default=Path(__file__).resolve().parents[1] / "build/instantgs-metal")
+    parser.add_argument("--prepared-frames", action="store_true", help="Read numbered PNG frames from a directory")
     parser.add_argument("--scene-only", action="store_true")
     args = parser.parse_args()
-    if not (2 <= args.frames <= 64 and 15000 <= args.points <= 300000 and 80 <= args.steps <= 100):
+    if args.steps is None:
+        args.steps = 3500 if args.quality else (800 if args.detail else 100)
+    high_resolution = args.detail or args.quality
+    if not (2 <= args.frames <= 64 and 15000 <= args.points <= 300000 and (high_resolution or 80 <= args.steps <= 100)):
         parser.error("Use 2..64 frames, 15000..300000 points and 80..100 steps")
     if not 224 <= args.resolution <= 1024 or args.resolution % 14:
         parser.error("Use a multiple of 14 from 224 to 1024")
     if args.device == "mps" and args.frames * args.resolution**2 > 12 * 504**2:
         parser.error("Reduce resolution or frame count to keep MPS attention memory bounded")
-    if not args.video.is_file() or not args.model.is_dir() or (not args.scene_only and not args.cli.is_file()):
+    valid_input = args.video.is_dir() if args.prepared_frames else args.video.is_file()
+    if not valid_input or not args.model.is_dir() or (not args.scene_only and not args.cli.is_file()):
         parser.error("Check the video, model directory and built CLI")
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     print("Sampling video", flush=True)
     start = time.perf_counter()
-    paths = sample(args.video.resolve(), out / "frames", args.frames)
+    if args.prepared_frames:
+        paths = [args.video / f"{i+1:04d}.png" for i in range(args.frames)]
+        if not all(path.is_file() for path in paths):
+            parser.error("Expected sequential PNG frames starting at 0001.png")
+        with Image.open(paths[0]) as first:
+            size = first.size
+        for path in paths[1:]:
+            with Image.open(path) as img:
+                if abs((img.width / img.height) / (size[0] / size[1]) - 1) > .01:
+                    parser.error("Expected consistent frame aspect ratios")
+    else:
+        paths = sample(args.video.resolve(), out / "frames", args.frames)
     sampled = time.perf_counter()
     print("Estimating cameras and depth", flush=True)
     pred = predict(paths, args.model.resolve(), args.device, args.resolution)
@@ -222,14 +263,15 @@ def main():
     if len(pred.depth) != len(paths):
         raise ValueError("Model output and input frame counts differ")
     print("Building the point cloud", flush=True)
-    report = write_scene(pred, out / "scene", args.points)
+    report = write_scene(pred, out / "scene", args.points, paths if high_resolution else None)
     prepared = time.perf_counter()
-    report.update(device=args.device, ffmpeg_s=sampled-start, model_load_and_inference_s=inferred-sampled,
+    report.update(device=args.device, ffmpeg_s=None if args.prepared_frames else sampled-start, model_load_and_inference_s=inferred-sampled,
                   scene_write_s=prepared-inferred, python_peak_rss_mib=peak_mib(resource.RUSAGE_SELF))
     if not args.scene_only:
         print("Training on Metal", flush=True)
-        metrics = train(args.cli.resolve(), out, args.steps, report["seeds"])
-        report.update(cli_wall_s=time.perf_counter()-prepared, train_s=metrics["train_seconds"],
+        metrics = train(args.cli.resolve(), out, args.steps, report["seeds"], high_resolution)
+        report.update(final_gaussians=metrics["final_gaussian_count"], detail=high_resolution,
+                      cli_wall_s=time.perf_counter()-prepared, train_s=metrics["train_seconds"],
                       steps=metrics["train_iterations"], metal_device=metrics["device"],
                       preview="training view 0")
     report.update(total_s=time.perf_counter()-start, largest_child_peak_rss_mib=peak_mib(resource.RUSAGE_CHILDREN))

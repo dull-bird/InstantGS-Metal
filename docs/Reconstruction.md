@@ -18,11 +18,13 @@ These are research references. Only DA3-Small is integrated for local video infe
 
 ## Local video setup
 
-Build the Mac app with `make`. Install [uv](https://docs.astral.sh/uv/) and [FFmpeg](https://ffmpeg.org/), then choose **Import Video…** and confirm setup. The [installer](../scripts/setup_video.py) downloads a Python 3.12 environment, a pinned [Depth Anything 3 source archive](https://github.com/ByteDance-Seed/Depth-Anything-3/tree/3d835ec1a5802d64a8b8b15f817a1ab54809bfe4), and the 137 MB DA3-Small checkpoint. It checks SHA-256 for the source archive, model config and weights. Downloads are stored in your user Library under `Application Support/InstantGS-Metal/Video`. The DA3-Small model card lists Apache 2.0. Other weights and dependencies have independent terms. No weights ship with InstantGS.
+Install [uv](https://docs.astral.sh/uv/), open the Mac app and choose Video or Photos. The app uses AVFoundation for movies and ImageIO for stills. Use two or more overlapping views of a static subject. Keep the orientation and aspect ratio consistent. The file picker and drag and drop use the same selection rules. The [installer](../scripts/setup_video.py) downloads a Python 3.12 environment, a pinned [Depth Anything 3 source archive](https://github.com/ByteDance-Seed/Depth-Anything-3/tree/3d835ec1a5802d64a8b8b15f817a1ab54809bfe4), and the 137 MB DA3-Small checkpoint. It checks SHA-256 for the source archive, model config and weights. Downloads are stored in your user Library under `Application Support/InstantGS-Metal/Video`. The DA3-Small model card lists Apache 2.0. Other weights and dependencies have independent terms. No weights ship with InstantGS.
 
 Use a steady shot of a static subject with visible texture. Walk around it and avoid zooms, cuts and pure camera rotation. After setup the video runs locally. Select **Show in Finder** to see the PLY, first-view PNG, timings and intermediate scene in `Movies/InstantGS`. Keep `timings.json` next to `model.ply` to restore the initial camera. Delete the output folder when you no longer need the source frames and model.
 
 ### Command line
+
+Install [FFmpeg](https://ffmpeg.org/) for command-line video decoding. The default is Quick. Append `--detail` for 800 steps or `--quality` for 3,500 steps. Both modes train on the larger sampled RGB frames with rescaled camera intrinsics and allow the Gaussian pool to grow. Depth estimation stays on the smaller image grid. To use prepared PNGs, replace the video argument with the directory and add `--prepared-frames --frames 12` for files numbered from `0001.png` to `0012.png`. Prepared-frame timings exclude decoding.
 
 ```sh
 python3 scripts/setup_video.py
@@ -31,7 +33,7 @@ PYTHONPATH="$runtime/da3" "$runtime/venv/bin/python" scripts/video_to_3dgs.py \
   clip.mp4 --model "$runtime/da3-small" --output output_instantgs/first-run
 ```
 
-Choose a new output directory for each run. Use `--scene-only` to stop after reconstruction. For lower memory use, try `--frames 8 --resolution 392`. The app uses 12 frames with a 504-pixel target long edge. The MPS guard limits the product of frame count and squared resolution. A 12-frame, 700-pixel trial was stopped near 30 GB of process footprint on a 32 GB Mac. Long or detailed scenes need a different sampling strategy.
+Choose a new output directory for each run. Use `--scene-only` to stop after reconstruction. For lower memory use, try `--frames 8 --resolution 392`. The app estimates depth from up to 12 frames with a 504-pixel target long edge. The MPS guard limits the product of frame count and squared resolution. A 12-frame, 700-pixel trial was stopped near 30 GB of process footprint on a 32 GB Mac. Long or detailed scenes need a different sampling strategy.
 
 The [converter](../scripts/video_to_3dgs.py) discards low-confidence depth samples and uses a fixed random seed to sample points from each view. It transforms camera translations and points into the same relative scale and uses the first camera as the world frame. The exported coordinates are not metric. At least 15,000 samples are required to skip sparse edge seeding. At 80–100 iterations the density update window closes before the first scheduled split.
 

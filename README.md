@@ -2,32 +2,39 @@
 
 [简体中文](README_CN.md) · [M6 measurements](benchmarks/m6.csv) · [Apache 2.0](LICENSE)
 
-Train 3D Gaussian splats from a video or a reconstructed scene, inspect them in a SwiftUI viewer and export a `.ply` or `.splat` model. This independent implementation draws on [InstantGS](https://arxiv.org/abs/2612.29510) and runs the training loop in C++20, Objective-C++ and Metal 3.1.
+Turn a video or overlapping photos into a 3D Gaussian scene on Apple Silicon. Orbit around the result, compare models and export PLY or SPLAT. The training engine is an independent C++20 and Metal implementation inspired by [InstantGS](https://arxiv.org/abs/2612.29510).
 
-[![A lighthouse video on the left and its reconstructed 3D model on the right](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/preview.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4)
+**[Download for Mac · Apple Silicon](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/InstantGS-Metal-3.8.0-beta.1-arm64.zip)** · [Beta notes and checksums](https://github.com/dull-bird/InstantGS-Metal/releases/tag/v3.8.0-beta.1)
 
-**Try it yourself** · [Download the four-second input video](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/lighthouse-input.mp4) and drag it into InstantGSViewer on `main`. The left side shows the 12 source frames. The right side shows new views rendered from the exported model after 100 Metal steps. DA3-Small estimated the cameras and depth from RGB alone.
+macOS 14 or later. This beta is ad hoc signed and has no Apple notarization. Gatekeeper may block it. A source build is available below.
 
-[Video to 3D · 6 s MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/video-to-splats.mp4) · [Training and a 360° orbit · 12 s MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+[![A pool house during Metal training and a full orbit, with a running training timer](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4)
 
-The second recording uses 96 views with known camera poses and colored surface points. It shows a training timelapse followed by a full orbit at step 2,400. Both recordings use an original synthetic scene on Apple M6. Playback time is independent of processing time.
+[Watch training and a 360° orbit · MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/villa.mp4) · The training clock shows actual accumulated Metal training time on M6. This separate demonstration uses 96 synthetic images with known camera poses and 100,800 colored surface samples. The first four seconds are a timelapse.
 
-[![Training timelapse and a full orbit around the lighthouse](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/orbit.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/lighthouse-demo-1/training-and-orbit.mp4)
+[![Input frames beside a 3,500-step reconstruction, with total and training time](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/reconstruction.gif)](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/reconstruction.mp4)
+
+[Watch the comparison · MP4](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/reconstruction.mp4) · [Download the input clip](https://github.com/dull-bird/InstantGS-Metal/releases/download/v3.8.0-beta.1/lighthouse-input.mp4)
+
+The left side shows the 12 original frames. The right shows the exported model from interpolated viewpoints. The Quality run on M6 took **64.56 s** from frame extraction through export, including **60.81 s** for 3,500 Metal steps at 1024×640. DA3-Small estimated cameras and depth from RGB alone. Fine edges still show artifacts. This single command-line run excludes setup and Python startup. The app uses a different frame decoder. Both demos use original synthetic scenes.
 
 **macOS 14+ on Apple Silicon** — The CLI and Metal pipelines were tested on an Apple M6. The viewer requests 120 Hz on supported displays. Actual presentation rate depends on the scene and display.
 
 **iOS 17+** — The [app sources and XcodeGen configuration](Apps/iOSApp) are included. The framework, Swift type check and unsigned Release app build passed for generic iOS devices. Signing, capture and performance on a physical iPhone remain unverified.
 
-## Start with a video
+## Open your first scene
 
-These features are on `main`. With Xcode and the Metal toolchain installed, run the following from the repository root.
+Unzip the download and move InstantGSViewer to Applications. Choose **Try Lighthouse Offline** to train the bundled example with no downloads. To build the viewer from source instead, use Xcode with the Metal toolchain and run `make && open build/InstantGSViewer.app` in the repository root. The source checkout excludes the sample and release artwork.
 
-```sh
-make
-open build/InstantGSViewer.app
-```
+| Input | How to open it |
+| --- | --- |
+| Short video | Drop a QuickTime-compatible clip or choose **Video…**. AVFoundation samples 12 frames. |
+| Photos | Choose **Photos…** or drag two or more JPEG, HEIC, PNG or TIFF files with similar aspect ratios. |
+| Photo folder | Choose **Folder…**. The app samples up to 12 photos in natural filename order from the top level. |
+| Reconstructed scene | Drop the scene folder or use **Open → Import GLUEMAP Result…** for two separate folders. |
+| Gaussian PLY | Drop the model, use **Open PLY…** or choose the app in Finder’s Open With menu. |
 
-1. **Import a video.** Drop a short clip into the window or choose **Import Video…**. Move around a stationary subject. The first run requires [uv](https://docs.astral.sh/uv/) and [FFmpeg](https://ffmpeg.org/). Confirm setup to download Python packages, DA3 source and [DA3-Small weights](https://huggingface.co/depth-anything/DA3-SMALL) (137 MB, Apache 2.0). Processing stays local. No COLMAP installation is required.
+1. **Choose quality.** Quick trains for 100 steps, Detail for 800 and Quality for 3,500. Photo and video reconstruction require [uv](https://docs.astral.sh/uv/). First use downloads Python packages, DA3 code and the [137 MB DA3-Small weights](https://huggingface.co/depth-anything/DA3-SMALL). The app processes images locally. Only the command-line video decoder needs FFmpeg.
 2. **Inspect the result.** The model opens from the first camera pose. Drag to orbit, right-drag to pan and scroll to zoom. Choose **Show in Finder** for the model, preview and timings in `Movies/InstantGS`.
 3. **Already have camera poses?** Use **Open Scene…** for a scene with `images/` and `sparse/0/`, then choose **Train**. For separate model and photo directories choose **Open → Import GLUEMAP Result…**. [ETH Zürich’s GLUEMAP](https://github.com/colmap/gluemap) requires CUDA for reconstruction. The Mac app imports its output.
 

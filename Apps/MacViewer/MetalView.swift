@@ -243,7 +243,7 @@ struct MetalSplatView: NSViewRepresentable {
                 guard let base = buf.baseAddress else { return false }
                 return igs_engine_render_comparison_rgba8(
                     handle, &cam, parent.splitMode, parent.splitRatio,
-                    0.05, 0.06, 0.08, base
+                    0, 0, 0, base
                 )
             }
 

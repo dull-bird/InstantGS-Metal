@@ -32,9 +32,9 @@ def fetch(url, path, digest):
 
 
 def main():
-    for tool in ("uv", "ffmpeg", "ffprobe", "curl"):
+    for tool in ("uv", "curl"):
         if not shutil.which(tool):
-            raise SystemExit(f"Missing {tool}. Install uv and FFmpeg before setup.")
+            raise SystemExit(f"Missing {tool}. Install uv before setup.")
     ROOT.mkdir(parents=True, exist_ok=True)
     marker = ROOT / "ready-v1"
     marker.unlink(missing_ok=True)
